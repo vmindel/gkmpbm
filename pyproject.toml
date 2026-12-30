@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gkmpbm"
+version = "0.1.0"
+description = "General-alphabet (DNA & modified-base) thermodynamic gapped k-mer modeling and de Bruijn universal/constrained/focused PBM array design"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "torch>=2.1",
+    "triton; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.urls]
+Homepage = "https://github.com/vmindel/gkmpbm"
+Repository = "https://github.com/vmindel/gkmpbm"
+Issues = "https://github.com/vmindel/gkmpbm/issues"
+
+[project.scripts]
+gkmpbm = "gkmpbm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

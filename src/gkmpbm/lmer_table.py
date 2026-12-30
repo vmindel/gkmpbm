@@ -1,0 +1,977 @@
+"""Phase 0: Primal gapped k-mer trainer, M^T w -> 4^l projector, lsgkm importer, and differentiable oracle."""
+
+from __future__ import annotations
+
+import itertools
+import math
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+from .encoding import (
+    AGCT_TO_ACGT,
+    acgt_onehot_to_seqs,
+    decode_lmer_agct,
+    encode_seq,
+    encode_seqs,
+    extract_ref_lmers,
+    rc_lmer_table,
+)
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover - CPU-only fallback
+    triton = None
+    tl = None
+    _HAS_TRITON = False
+
+
+def build_gapped_kmer_masks(
+    l: int = 11,
+    k: int = 7,
+    basis_mode: str = "span_anchored",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (kept_shifts, gap_shifts) int32 arrays for gapped k-mer projections.
+
+    Positions are indexed 0..l-1 from MSB (shift 2*(l-1)) to LSB (shift 0).
+    - basis_mode='gkm': all C(l, k) masks (330 at l=11, k=7).
+    - basis_mode='span_anchored': all C(l-1, k-1) masks anchored at pos 0 (210 at l=11, k=7).
+    """
+    if not (1 <= k <= l):
+        raise ValueError(f"Expected 1 <= k <= l, got l={l}, k={k}.")
+    if basis_mode == "gkm":
+        combos = list(itertools.combinations(range(l), k))
+    elif basis_mode == "span_anchored":
+        combos = [(0,) + rest for rest in itertools.combinations(range(1, l), k - 1)]
+    else:
+        raise ValueError(f"Unknown basis_mode={basis_mode!r}; use 'gkm' or 'span_anchored'.")
+
+    n_masks = len(combos)
+    n_gaps = l - k
+    kept_shifts = np.empty((n_masks, k), dtype=np.int32)
+    gap_shifts = np.empty((n_masks, n_gaps), dtype=np.int32)
+    for m, kept in enumerate(combos):
+        kept_set = set(kept)
+        gaps = [p for p in range(l) if p not in kept_set]
+        for j, p in enumerate(kept):
+            kept_shifts[m, j] = 2 * (l - 1 - p)
+        for j, p in enumerate(gaps):
+            gap_shifts[m, j] = 2 * (l - 1 - p)
+    return kept_shifts, gap_shifts
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _gkm_to_lmer_kernel(
+        w_ptr,
+        kept_shifts_ptr,
+        out_ptr,
+        N_LMERS: tl.constexpr,
+        N_MASKS: tl.constexpr,
+        K: tl.constexpr,
+        KMER_STRIDE: tl.constexpr,
+        BLOCK_U: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        u = pid * BLOCK_U + tl.arange(0, BLOCK_U)
+        mask_u = u < N_LMERS
+        acc = tl.zeros((BLOCK_U,), dtype=tl.float32)
+        for m in range(N_MASKS):
+            code = tl.zeros((BLOCK_U,), dtype=tl.int32)
+            base_shift = m * K
+            for j in tl.static_range(K):
+                sh = tl.load(kept_shifts_ptr + base_shift + j)
+                code = (code << 2) | ((u >> sh) & 3)
+            val = tl.load(w_ptr + m * KMER_STRIDE + code, mask=mask_u, other=0.0)
+            acc += val.to(tl.float32)
+        tl.store(out_ptr + u, acc, mask=mask_u)
+
+    @triton.jit
+    def _lmer_to_gkm_kernel(
+        c_ptr,
+        kept_shifts_ptr,
+        gap_shifts_ptr,
+        out_ptr,
+        N_KMERS: tl.constexpr,
+        K: tl.constexpr,
+        N_GAPS: tl.constexpr,
+        N_GAP_COMBOS: tl.constexpr,
+        BLOCK_A: tl.constexpr,
+    ):
+        pid_a = tl.program_id(0)
+        m = tl.program_id(1)
+        a = pid_a * BLOCK_A + tl.arange(0, BLOCK_A)
+        mask_a = a < N_KMERS
+
+        base_u = tl.zeros((BLOCK_A,), dtype=tl.int32)
+        base_k = m * K
+        for j in tl.static_range(K):
+            sh = tl.load(kept_shifts_ptr + base_k + j)
+            a_shift = 2 * (K - 1 - j)
+            base_u = base_u | (((a >> a_shift) & 3) << sh)
+
+        acc = tl.zeros((BLOCK_A,), dtype=tl.float32)
+        base_g = m * N_GAPS
+        for g_idx in range(N_GAP_COMBOS):
+            gap_u = 0
+            for j in tl.static_range(N_GAPS):
+                sh = tl.load(gap_shifts_ptr + base_g + j)
+                g_shift = 2 * (N_GAPS - 1 - j)
+                gap_u = gap_u | (((g_idx >> g_shift) & 3) << sh)
+            val = tl.load(c_ptr + (base_u | gap_u), mask=mask_a, other=0.0)
+            acc += val.to(tl.float32)
+
+        tl.store(out_ptr + m * N_KMERS + a, acc, mask=mask_a)
+
+    @triton.jit
+    def _lsgkm_eval_kernel(
+        sv_lmers_ptr,
+        sv_weights_ptr,
+        h_ptr,
+        out_ptr,
+        N_LMERS: tl.constexpr,
+        N_SV: tl.constexpr,
+        MAX_D: tl.constexpr,
+        MASK_LOWBITS: tl.constexpr,
+        BLOCK_U: tl.constexpr,
+        BLOCK_SV: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        u = pid * BLOCK_U + tl.arange(0, BLOCK_U)
+        mask_u = u < N_LMERS
+        acc = tl.zeros((BLOCK_U,), dtype=tl.float32)
+
+        for sv_start in range(0, N_SV, BLOCK_SV):
+            sv_offs = sv_start + tl.arange(0, BLOCK_SV)
+            mask_sv = sv_offs < N_SV
+            sv_codes = tl.load(sv_lmers_ptr + sv_offs, mask=mask_sv, other=0)
+            sv_w = tl.load(sv_weights_ptr + sv_offs, mask=mask_sv, other=0.0)
+
+            diff = u[:, None] ^ sv_codes[None, :]
+            neq = (diff | (diff >> 1)) & MASK_LOWBITS
+            # Parallel SWAR popcount on up to 30 bits (l <= 15)
+            neq = neq - ((neq >> 1) & 0x55555555)
+            neq = (neq & 0x33333333) + ((neq >> 2) & 0x33333333)
+            mm = (((neq + (neq >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24
+            valid = (mm <= MAX_D) & mask_sv[None, :]
+            h_val = tl.load(h_ptr + tl.where(valid, mm, 0), mask=valid, other=0.0)
+            acc += tl.sum(h_val * sv_w[None, :], axis=1)
+
+        tl.store(out_ptr + u, acc, mask=mask_u)
+
+
+def project_gkm_to_lmer(
+    w: torch.Tensor,
+    kept_shifts: torch.Tensor,
+    l: int = 11,
+    k: int = 7,
+    rc_symmetric: bool = True,
+) -> torch.Tensor:
+    """Compute v = S_rc M^T w in R^{4^l} from gapped k-mer weights w of shape (n_masks, 4^k)."""
+    n_masks, n_kmers = w.shape
+    if n_kmers != (1 << (2 * k)):
+        raise ValueError(f"Expected w.shape[1] == 4**k == {1 << (2*k)}, got {n_kmers}.")
+    n_lmers = 1 << (2 * l)
+
+    if _HAS_TRITON and w.is_cuda and w.dtype == torch.float32:
+        out = torch.empty((n_lmers,), dtype=torch.float32, device=w.device)
+        block_u = 1024
+        grid = (triton.cdiv(n_lmers, block_u),)
+        _gkm_to_lmer_kernel[grid](
+            w.contiguous(),
+            kept_shifts.contiguous(),
+            out,
+            N_LMERS=n_lmers,
+            N_MASKS=n_masks,
+            K=k,
+            KMER_STRIDE=n_kmers,
+            BLOCK_U=block_u,
+        )
+    else:
+        u = torch.arange(n_lmers, dtype=torch.int64, device=w.device)
+        out = torch.zeros((n_lmers,), dtype=w.dtype, device=w.device)
+        shifts_cpu = kept_shifts.detach().cpu().numpy()
+        for m in range(n_masks):
+            code = torch.zeros_like(u)
+            for j in range(k):
+                code = (code << 2) | ((u >> int(shifts_cpu[m, j])) & 3)
+            out.add_(w[m, code])
+
+    if rc_symmetric:
+        rc_idx = rc_lmer_table(l, device=w.device).long()
+        out = 0.5 * (out + out[rc_idx])
+    return out
+
+
+def project_lmer_to_gkm(
+    c: torch.Tensor,
+    kept_shifts: torch.Tensor,
+    gap_shifts: torch.Tensor,
+    l: int = 11,
+    k: int = 7,
+    rc_symmetric: bool = True,
+) -> torch.Tensor:
+    """Exact adjoint g = M (S_rc c) of shape (n_masks, 4^k) for c in R^{4^l}."""
+    n_lmers = 1 << (2 * l)
+    if c.numel() != n_lmers:
+        raise ValueError(f"Expected c.numel() == {n_lmers}, got {c.numel()}.")
+    n_masks = kept_shifts.shape[0]
+    n_kmers = 1 << (2 * k)
+    n_gaps = l - k
+
+    c_eff = c
+    if rc_symmetric:
+        rc_idx = rc_lmer_table(l, device=c.device).long()
+        c_eff = 0.5 * (c + c[rc_idx])
+
+    if _HAS_TRITON and c_eff.is_cuda and c_eff.dtype == torch.float32 and n_gaps <= 6:
+        out = torch.empty((n_masks, n_kmers), dtype=torch.float32, device=c_eff.device)
+        block_a = 256
+        grid = (triton.cdiv(n_kmers, block_a), n_masks)
+        _lmer_to_gkm_kernel[grid](
+            c_eff.contiguous(),
+            kept_shifts.contiguous(),
+            gap_shifts.contiguous(),
+            out,
+            N_KMERS=n_kmers,
+            K=k,
+            N_GAPS=n_gaps,
+            N_GAP_COMBOS=1 << (2 * n_gaps),
+            BLOCK_A=block_a,
+        )
+        return out
+
+    u = torch.arange(n_lmers, dtype=torch.int64, device=c_eff.device)
+    out = torch.zeros((n_masks, n_kmers), dtype=c_eff.dtype, device=c_eff.device)
+    shifts_cpu = kept_shifts.detach().cpu().numpy()
+    for m in range(n_masks):
+        code = torch.zeros_like(u)
+        for j in range(k):
+            code = (code << 2) | ((u >> int(shifts_cpu[m, j])) & 3)
+        out[m].index_add_(0, code, c_eff)
+    return out
+
+
+class GkmProjectFunction(torch.autograd.Function):
+    """Differentiable projection w (n_masks, 4^k) -> v (4^l)."""
+
+    @staticmethod
+    def forward(ctx, w, kept_shifts, gap_shifts, l: int, k: int, rc_symmetric: bool):
+        ctx.save_for_backward(kept_shifts, gap_shifts)
+        ctx.l = l
+        ctx.k = k
+        ctx.rc_symmetric = rc_symmetric
+        return project_gkm_to_lmer(w, kept_shifts, l=l, k=k, rc_symmetric=rc_symmetric)
+
+    @staticmethod
+    def backward(ctx, grad_v):
+        kept_shifts, gap_shifts = ctx.saved_tensors
+        grad_w = project_lmer_to_gkm(
+            grad_v,
+            kept_shifts,
+            gap_shifts,
+            l=ctx.l,
+            k=ctx.k,
+            rc_symmetric=ctx.rc_symmetric,
+        )
+        return grad_w, None, None, None, None, None
+
+
+def _pack_lmers_for_sequences(
+    seqs_agct: torch.Tensor,
+    l: int,
+    left_flank: torch.Tensor | None = None,
+    right_flank: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return (N, W) int32 tensor of all valid l-mer codes per sequence."""
+    s = seqs_agct
+    if s.ndim == 1:
+        s = s.unsqueeze(0)
+    parts = []
+    if left_flank is not None and left_flank.numel() > 0:
+        lf = left_flank.to(device=s.device, dtype=s.dtype)
+        if lf.ndim == 1:
+            lf = lf.unsqueeze(0).expand(s.shape[0], -1)
+        if lf.shape[1] > l - 1:
+            lf = lf[:, -(l - 1) :]
+        parts.append(lf)
+    parts.append(s)
+    if right_flank is not None and right_flank.numel() > 0:
+        rf = right_flank.to(device=s.device, dtype=s.dtype)
+        if rf.ndim == 1:
+            rf = rf.unsqueeze(0).expand(s.shape[0], -1)
+        if rf.shape[1] > l - 1:
+            rf = rf[:, : l - 1]
+        parts.append(rf)
+    full = torch.cat(parts, dim=1) if len(parts) > 1 else s
+    # Extract in chunks to cap VRAM peak on 500k+ sequence datasets
+    bsz, seq_len = full.shape
+    n_win = seq_len - l + 1
+    out = torch.empty((bsz, n_win), dtype=torch.int32, device=s.device)
+    chunk = 65536
+    for s0 in range(0, bsz, chunk):
+        s1 = min(bsz, s0 + chunk)
+        ref = extract_ref_lmers(full[s0:s1], l=l)
+        out[s0:s1] = ref[:, l - 1 :]
+    return out
+
+
+class PrimalGkmModel:
+    """Primal gapped k-mer linear/logistic model collapsed to an exact 4^l lookup table v."""
+
+    def __init__(
+        self,
+        l: int = 11,
+        k: int = 7,
+        basis_mode: str = "span_anchored",
+        rc_symmetric: bool = True,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype = torch.float32,
+    ):
+        self.l = l
+        self.k = k
+        self.basis_mode = basis_mode
+        self.rc_symmetric = rc_symmetric
+        self.device = torch.device(
+            "cuda" if (device is None and torch.cuda.is_available()) else (device or "cpu")
+        )
+        self.dtype = dtype
+
+        kept_np, gap_np = build_gapped_kmer_masks(l=l, k=k, basis_mode=basis_mode)
+        self.kept_shifts = torch.as_tensor(kept_np, dtype=torch.int32, device=self.device)
+        self.gap_shifts = torch.as_tensor(gap_np, dtype=torch.int32, device=self.device)
+        self.n_masks = int(kept_np.shape[0])
+        self.w: torch.Tensor | None = None
+        self.v: torch.Tensor | None = None
+        self.bias: float = 0.0
+
+    def _to_agct_tensor(self, seqs: str | Sequence[str] | torch.Tensor) -> torch.Tensor:
+        if isinstance(seqs, torch.Tensor):
+            return seqs.to(device=self.device, dtype=torch.long)
+        if isinstance(seqs, str):
+            return torch.as_tensor(encode_seq(seqs), dtype=torch.long, device=self.device).unsqueeze(0)
+        return encode_seqs(seqs, device=self.device, dtype=torch.long)
+
+    def _to_flank(self, flank: str | torch.Tensor | None) -> torch.Tensor | None:
+        if flank is None:
+            return None
+        if isinstance(flank, str):
+            if len(flank) == 0:
+                return None
+            return torch.as_tensor(encode_seq(flank), dtype=torch.long, device=self.device)
+        return flank.to(device=self.device, dtype=torch.long)
+
+    def fit_ridge(
+        self,
+        seqs: Sequence[str] | torch.Tensor,
+        y: np.ndarray | torch.Tensor,
+        lam: float = 1e4,
+        max_iter: int = 150,
+        tol: float = 1e-6,
+        left_flank: str | torch.Tensor | None = None,
+        right_flank: str | torch.Tensor | None = None,
+        sample_weight: np.ndarray | torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        """Solve exact primal gkm Ridge regression via matrix-free Conjugate Gradient."""
+        seqs_t = self._to_agct_tensor(seqs)
+        lf = self._to_flank(left_flank)
+        rf = self._to_flank(right_flank)
+        lmers = _pack_lmers_for_sequences(seqs_t, self.l, lf, rf)  # (N, W) int32
+        n_seq, n_win = lmers.shape
+        n_lmers = 1 << (2 * self.l)
+        chunk = 65536
+
+        y_t = torch.as_tensor(y, dtype=self.dtype, device=self.device).reshape(-1)
+        if y_t.shape[0] != n_seq:
+            raise ValueError(f"len(y)={y_t.shape[0]} != N={n_seq}.")
+
+        if sample_weight is not None:
+            sw = torch.as_tensor(sample_weight, dtype=self.dtype, device=self.device).reshape(-1)
+            sw_sum = sw.sum()
+            y_mean = (sw * y_t).sum() / sw_sum
+        else:
+            sw = None
+            sw_sum = torch.tensor(float(n_seq), dtype=self.dtype, device=self.device)
+            y_mean = y_t.mean()
+
+        y_cent = y_t - y_mean
+
+        def apply_x_raw(v_vec: torch.Tensor) -> torch.Tensor:
+            pred = torch.empty((n_seq,), dtype=self.dtype, device=self.device)
+            for s0 in range(0, n_seq, chunk):
+                s1 = min(n_seq, s0 + chunk)
+                pred[s0:s1] = v_vec[lmers[s0:s1].long()].sum(dim=1)
+            return pred
+
+        def apply_x_cent(v_vec: torch.Tensor) -> torch.Tensor:
+            pred = apply_x_raw(v_vec)
+            if sw is not None:
+                return pred - (sw * pred).sum() / sw_sum
+            return pred - pred.mean()
+
+        def apply_xt_cent(z: torch.Tensor) -> torch.Tensor:
+            if sw is not None:
+                wz = sw * z
+                z_eff = wz - sw * (wz.sum() / sw_sum)
+            else:
+                z_eff = z - z.mean()
+            c = torch.zeros((n_lmers,), dtype=self.dtype, device=self.device)
+            for s0 in range(0, n_seq, chunk):
+                s1 = min(n_seq, s0 + chunk)
+                z_exp = z_eff[s0:s1].unsqueeze(1).expand(s1 - s0, n_win).reshape(-1)
+                c.index_add_(0, lmers[s0:s1].reshape(-1).long(), z_exp)
+            return c
+
+        def apply_a(w_vec: torch.Tensor) -> torch.Tensor:
+            v_p = project_gkm_to_lmer(
+                w_vec, self.kept_shifts, l=self.l, k=self.k, rc_symmetric=self.rc_symmetric
+            )
+            z = apply_x_cent(v_p)
+            c = apply_xt_cent(z)
+            g = project_lmer_to_gkm(
+                c,
+                self.kept_shifts,
+                self.gap_shifts,
+                l=self.l,
+                k=self.k,
+                rc_symmetric=self.rc_symmetric,
+            )
+            return g + float(lam) * w_vec
+
+        # Right-hand side b = M S_rc X^T P y
+        c_rhs = apply_xt_cent(y_cent)
+        b = project_lmer_to_gkm(
+            c_rhs,
+            self.kept_shifts,
+            self.gap_shifts,
+            l=self.l,
+            k=self.k,
+            rc_symmetric=self.rc_symmetric,
+        )
+        b_norm = float(torch.linalg.vector_norm(b.double()).item())
+        w = torch.zeros_like(b)
+        if b_norm == 0.0:
+            self.w = w
+            self.v = torch.zeros((n_lmers,), dtype=torch.float32, device=self.device)
+            self.bias = float(y_mean.item())
+            return {"iters": 0, "rel_resid": 0.0}
+
+        r = b.clone()
+        p = r.clone()
+        rsold = float((r.double() * r.double()).sum().item())
+        iters = 0
+        rel_resid = 1.0
+
+        for it in range(1, max_iter + 1):
+            iters = it
+            ap = apply_a(p)
+            pap = float((p.double() * ap.double()).sum().item())
+            if pap <= 0.0:
+                break
+            alpha = rsold / pap
+            w.add_(p, alpha=alpha)
+            if it % 25 == 0:
+                r = b - apply_a(w)
+            else:
+                r.sub_(ap, alpha=alpha)
+            rsnew = float((r.double() * r.double()).sum().item())
+            rel_resid = math.sqrt(max(rsnew, 0.0)) / b_norm
+            if rel_resid < tol:
+                break
+            beta = rsnew / max(rsold, 1e-30)
+            p.mul_(beta).add_(r)
+            rsold = rsnew
+
+        self.w = w.detach()
+        v_raw = project_gkm_to_lmer(
+            self.w, self.kept_shifts, l=self.l, k=self.k, rc_symmetric=self.rc_symmetric
+        )
+        raw_preds = apply_x_raw(v_raw)
+        if sw is not None:
+            pred_mean = float(((sw * raw_preds).sum() / sw_sum).item())
+        else:
+            pred_mean = float(raw_preds.mean().item())
+        self.v = v_raw.to(torch.float32).detach()
+        self.bias = float(y_mean.item()) - pred_mean
+        return {"iters": iters, "rel_resid": rel_resid}
+
+    def fit_logistic(
+        self,
+        seqs: Sequence[str] | torch.Tensor,
+        y_bin: np.ndarray | torch.Tensor,
+        lam: float = 1e2,
+        max_iter: int = 80,
+        lr: float = 1.0,
+        left_flank: str | torch.Tensor | None = None,
+        right_flank: str | torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        """Fit binary logistic primal gkm classifier via L-BFGS."""
+        seqs_t = self._to_agct_tensor(seqs)
+        lf = self._to_flank(left_flank)
+        rf = self._to_flank(right_flank)
+        lmers = _pack_lmers_for_sequences(seqs_t, self.l, lf, rf)
+        y_t = torch.as_tensor(y_bin, dtype=self.dtype, device=self.device).reshape(-1)
+        n_kmers = 1 << (2 * self.k)
+
+        w_param = nn.Parameter(
+            torch.zeros((self.n_masks, n_kmers), dtype=self.dtype, device=self.device)
+        )
+        p_pos = float(y_t.mean().clamp(1e-5, 1.0 - 1e-5).item())
+        b_param = nn.Parameter(
+            torch.tensor(math.log(p_pos / (1.0 - p_pos)), dtype=self.dtype, device=self.device)
+        )
+        opt = torch.optim.LBFGS(
+            [w_param, b_param],
+            lr=lr,
+            max_iter=max_iter,
+            history_size=20,
+            line_search_fn="strong_wolfe",
+        )
+        bce = nn.BCEWithLogitsLoss(reduction="sum")
+        last_loss = {"val": float("nan")}
+
+        def closure():
+            opt.zero_grad()
+            v_cur = GkmProjectFunction.apply(
+                w_param, self.kept_shifts, self.gap_shifts, self.l, self.k, self.rc_symmetric
+            )
+            logits = v_cur[lmers.long()].sum(dim=1) + b_param
+            loss = bce(logits, y_t) + 0.5 * float(lam) * (w_param * w_param).sum()
+            loss.backward()
+            last_loss["val"] = float(loss.item())
+            return loss
+
+        opt.step(closure)
+        self.w = w_param.detach()
+        self.v = project_gkm_to_lmer(
+            self.w, self.kept_shifts, l=self.l, k=self.k, rc_symmetric=self.rc_symmetric
+        ).to(torch.float32).detach()
+        self.bias = float(b_param.detach().item())
+        return {"loss": last_loss["val"]}
+
+    @torch.no_grad()
+    def predict(
+        self,
+        seqs: Sequence[str] | torch.Tensor,
+        left_flank: str | torch.Tensor | None = None,
+        right_flank: str | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Predict S(s) + bias for each sequence."""
+        if self.v is None:
+            raise RuntimeError("Model has not been fitted yet.")
+        seqs_t = self._to_agct_tensor(seqs)
+        lf = self._to_flank(left_flank)
+        rf = self._to_flank(right_flank)
+        lmers = _pack_lmers_for_sequences(seqs_t, self.l, lf, rf)
+        n_seq = lmers.shape[0]
+        preds = torch.empty((n_seq,), dtype=torch.float32, device=self.device)
+        chunk = 65536
+        for s0 in range(0, n_seq, chunk):
+            s1 = min(n_seq, s0 + chunk)
+            preds[s0:s1] = self.v[lmers[s0:s1].long()].sum(dim=1) + self.bias
+        return preds
+
+    @torch.no_grad()
+    def score_short_motifs(self, motifs: Sequence[str]) -> np.ndarray:
+        """Score exact l-mers or shorter/longer candidate motifs (mixed lengths allowed)."""
+        if self.v is None:
+            raise RuntimeError("Model has not been fitted yet.")
+        if len(motifs) == 0:
+            return np.empty(0, dtype=np.float64)
+        out = np.empty(len(motifs), dtype=np.float64)
+        by_len: dict[int, list[int]] = {}
+        for i, m in enumerate(motifs):
+            by_len.setdefault(len(m), []).append(i)
+
+        for m_len, idxs in by_len.items():
+            sub_m = [motifs[i] for i in idxs]
+            if m_len >= self.l:
+                preds = self.predict(sub_m).detach().cpu().numpy().astype(np.float64)
+                for out_i, val in zip(idxs, preds):
+                    out[out_i] = val
+                continue
+
+            delta = self.l - m_len
+            n_align = delta + 1
+            n_flanks = 4**delta
+            n_ext = n_align * n_flanks
+            if n_ext <= 4096:
+                flank_strs = ["".join(t) for t in itertools.product("ACGT", repeat=delta)]
+                m_chunk = max(1, 65536 // n_ext)
+                for i0 in range(0, len(sub_m), m_chunk):
+                    ch_m = sub_m[i0 : i0 + m_chunk]
+                    ch_idx = idxs[i0 : i0 + m_chunk]
+                    padded = [
+                        f[:pad_l] + m + f[pad_l:]
+                        for m in ch_m
+                        for pad_l in range(n_align)
+                        for f in flank_strs
+                    ]
+                    preds = self.predict(padded).detach().cpu().numpy().astype(np.float64)
+                    preds = preds.reshape(len(ch_m), n_align, n_flanks)
+                    vals = self.bias + float(n_align) * (preds.mean(axis=(1, 2)) - self.bias)
+                    for out_i, val in zip(ch_idx, vals):
+                        out[out_i] = val
+            else:
+                rng = np.random.default_rng(12345)
+                chars = np.array(list("ACGT"))
+                n_bg = 64
+                acc = np.zeros(len(sub_m), dtype=np.float64)
+                for bg_i in range(n_bg):
+                    pad_l = bg_i % n_align
+                    pad_r = delta - pad_l
+                    lf = "".join(rng.choice(chars, size=pad_l)) if pad_l > 0 else ""
+                    rf = "".join(rng.choice(chars, size=pad_r)) if pad_r > 0 else ""
+                    padded = [lf + m + rf for m in sub_m]
+                    acc += self.predict(padded).detach().cpu().numpy().astype(np.float64)
+                vals = self.bias + float(n_align) * ((acc / float(n_bg)) - self.bias)
+                for out_i, val in zip(idxs, vals):
+                    out[out_i] = val
+        return out
+
+    @torch.no_grad()
+    def top_lmers(self, top_n: int = 50, canonical_ds: bool = True) -> pd.DataFrame:
+        """Return top-scoring l-mers from the collapsed 4^l lookup table v."""
+        if self.v is None:
+            raise RuntimeError("Model has not been fitted yet.")
+        v_np = self.v.detach().cpu().numpy().astype(np.float64)
+        rc_np = rc_lmer_table(self.l, device="cpu").numpy().astype(np.int64)
+        u_all = np.arange(v_np.size, dtype=np.int64)
+        if canonical_ds and self.rc_symmetric:
+            cand = u_all[u_all <= rc_np]
+        else:
+            cand = u_all
+        n_take = min(int(top_n), int(cand.size))
+        if n_take <= 0:
+            return pd.DataFrame(columns=["lmer", "rc_lmer", "weight_v"])
+        sub_v = v_np[cand]
+        part = np.argpartition(sub_v, -n_take)[-n_take:]
+        top_u = cand[part[np.argsort(-sub_v[part])]]
+        rows = []
+        for u in top_u:
+            ui = int(u)
+            ri = int(rc_np[ui])
+            rows.append(
+                {
+                    "lmer": decode_lmer_agct(ui, l=self.l),
+                    "rc_lmer": decode_lmer_agct(ri, l=self.l),
+                    "weight_v": float(v_np[ui]),
+                }
+            )
+        return pd.DataFrame(rows)
+
+    def to_oracle(
+        self,
+        left_flank: str | torch.Tensor | None = None,
+        right_flank: str | torch.Tensor | None = None,
+    ) -> "AdditiveLmerOracle":
+        """Wrap the collapsed lookup table v as a differentiable tangermeme/ledidi oracle."""
+        if self.v is None:
+            raise RuntimeError("Model has not been fitted yet.")
+        return AdditiveLmerOracle(
+            v=self.v,
+            bias=self.bias,
+            l=self.l,
+            left_flank=left_flank,
+            right_flank=right_flank,
+        )
+
+    def save(self, path: str | Path) -> None:
+        """Save fitted PrimalGkmModel checkpoint portably (CPU tensors)."""
+        if self.v is None or self.w is None:
+            raise RuntimeError("Cannot save an unfitted PrimalGkmModel.")
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model_class": "PrimalGkmModel",
+                "q": 4,
+                "l": self.l,
+                "k": self.k,
+                "basis_mode": self.basis_mode,
+                "rc_symmetric": self.rc_symmetric,
+                "w": self.w.detach().cpu(),
+                "v": self.v.detach().cpu(),
+                "bias": float(self.bias),
+            },
+            out_path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path, device: torch.device | str | None = None) -> "PrimalGkmModel":
+        """Load a saved PrimalGkmModel checkpoint onto `device` (auto CUDA/CPU if None)."""
+        ck = torch.load(Path(path), map_location="cpu", weights_only=False)
+        model = cls(
+            l=int(ck["l"]),
+            k=int(ck["k"]),
+            basis_mode=str(ck.get("basis_mode", "span_anchored")),
+            rc_symmetric=bool(ck.get("rc_symmetric", True)),
+            device=device,
+        )
+        model.w = ck["w"].to(device=model.device, dtype=model.dtype)
+        model.v = ck["v"].to(device=model.device, dtype=torch.float32)
+        model.bias = float(ck["bias"])
+        return model
+
+
+def _gkm_mismatch_weights(l: int, k: int, d: int) -> np.ndarray:
+    """Exact gapped k-mer mismatch polynomial h_m = C(l - m, k) for 0 <= m <= d."""
+    h = np.zeros(l + 1, dtype=np.float32)
+    for m in range(min(d, l - k) + 1):
+        h[m] = float(math.comb(l - m, k))
+    return h
+
+
+def load_lsgkm_model(
+    path: str | Path,
+    device: torch.device | str | None = None,
+    normalize_sv: bool = False,
+) -> tuple[torch.Tensor, float, dict]:
+    """Parse an lsgkm .model.txt file and collapse it into an exact (4^l,) float32 table v.
+
+    Supports linear gapped k-mer kernels ('gkm', 'est_gkm', 'wgkm').
+    Returns (v, bias=-rho, metadata_dict).
+    """
+    dev = torch.device(
+        "cuda" if (device is None and torch.cuda.is_available()) else (device or "cpu")
+    )
+    meta: dict[str, object] = {}
+    sv_alphas: list[float] = []
+    sv_seqs: list[str] = []
+
+    with open(path, "r", encoding="ascii") as fh:
+        in_sv = False
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not in_sv:
+                if line == "SV":
+                    in_sv = True
+                    continue
+                parts = line.split()
+                key = parts[0]
+                if key in ("L", "k", "d", "nr_class", "total_sv"):
+                    meta[key] = int(parts[1])
+                elif key in ("rho", "gamma"):
+                    meta[key] = float(parts[1])
+                else:
+                    meta[key] = " ".join(parts[1:])
+            else:
+                parts = line.split()
+                alpha = float(parts[0])
+                seq = parts[1].split("#")[0].upper()
+                sv_alphas.append(alpha)
+                sv_seqs.append(seq)
+
+    kernel_type = str(meta.get("kernel_type", "gkm")).lower()
+    if "rbf" in kernel_type or "wgkm" in kernel_type:
+        raise ValueError(
+            f"lsgkm kernel_type={kernel_type!r} cannot collapse exactly to a position-invariant 4^l table; "
+            "only unweighted linear gkm models are supported."
+        )
+    l = int(meta["L"])
+    k = int(meta["k"])
+    d = int(meta.get("d", l - k))
+    rho = float(meta.get("rho", 0.0))
+    label_parts = str(meta.get("label", "1 -1")).split()
+    label_sign = -1.0 if (label_parts and label_parts[0] == "-1") else 1.0
+    rho *= label_sign
+    if label_sign < 0.0:
+        sv_alphas = [-a for a in sv_alphas]
+
+    h_np = _gkm_mismatch_weights(l=l, k=k, d=d)
+    rc_idx = rc_lmer_table(l=l, device="cpu").numpy()
+
+    # Aggregate support vector l-mer counts (+ RC) into a compact dict of unique SV l-mers
+    lmer_weights: dict[int, float] = {}
+    for alpha, seq in zip(sv_alphas, sv_seqs):
+        if len(seq) < l:
+            continue
+        arr = encode_seq(seq)
+        codes = extract_ref_lmers(torch.as_tensor(arr, dtype=torch.long).unsqueeze(0), l=l)[
+            0, l - 1 :
+        ].numpy()
+        scale = 1.0
+        if normalize_sv:
+            # Self-kernel K_raw(x, x) over both strands
+            both = np.concatenate([codes, rc_idx[codes]])
+            diff = both[:, None] ^ both[None, :]
+            neq = (diff | (diff >> 1)) & sum(1 << (2 * i) for i in range(l))
+            mm = np.vectorize(int.bit_count)(neq)
+            k_self = float(np.sum(h_np[np.minimum(mm, l)]))
+            if k_self > 0.0:
+                scale = 1.0 / math.sqrt(k_self)
+        eff_alpha = alpha * scale
+        for u in codes:
+            ui = int(u)
+            ru = int(rc_idx[ui])
+            lmer_weights[ui] = lmer_weights.get(ui, 0.0) + eff_alpha
+            lmer_weights[ru] = lmer_weights.get(ru, 0.0) + eff_alpha
+
+    n_lmers = 1 << (2 * l)
+    if not lmer_weights:
+        return torch.zeros((n_lmers,), dtype=torch.float32, device=dev), -rho, meta
+
+    sv_codes_t = torch.tensor(list(lmer_weights.keys()), dtype=torch.int32, device=dev)
+    sv_w_t = torch.tensor(list(lmer_weights.values()), dtype=torch.float32, device=dev)
+    h_t = torch.as_tensor(h_np, dtype=torch.float32, device=dev)
+    mask_lowbits = sum(1 << (2 * i) for i in range(l))
+
+    if _HAS_TRITON and dev.type == "cuda":
+        v = torch.empty((n_lmers,), dtype=torch.float32, device=dev)
+        block_u = 256
+        grid = (triton.cdiv(n_lmers, block_u),)
+        _lsgkm_eval_kernel[grid](
+            sv_codes_t,
+            sv_w_t,
+            h_t,
+            v,
+            N_LMERS=n_lmers,
+            N_SV=int(sv_codes_t.numel()),
+            MAX_D=min(d, l - k),
+            MASK_LOWBITS=mask_lowbits,
+            BLOCK_U=block_u,
+            BLOCK_SV=64,
+        )
+    else:
+        u_all = torch.arange(n_lmers, dtype=torch.int32, device=dev)
+        v = torch.zeros((n_lmers,), dtype=torch.float32, device=dev)
+        chunk = 4096
+        for start in range(0, n_lmers, chunk):
+            u_c = u_all[start : start + chunk]
+            diff = u_c[:, None] ^ sv_codes_t[None, :]
+            neq = (diff | (diff >> 1)) & mask_lowbits
+            # SWAR bitcount in int64
+            x = neq.to(torch.int64)
+            mm = torch.zeros_like(x)
+            for bit in range(l):
+                mm = mm + ((x >> (2 * bit)) & 1)
+            valid = mm <= min(d, l - k)
+            h_vals = torch.where(valid, h_t[mm.clamp(max=l)], torch.zeros_like(sv_w_t[0]))
+            v[start : start + chunk] = (h_vals * sv_w_t[None, :]).sum(dim=1)
+
+    return v, -rho, meta
+
+
+class _AdditiveLmerFn(torch.autograd.Function):
+    """Exact multilinear forward/backward of S(X) at discrete straight-through one-hot inputs."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_acgt: torch.Tensor,
+        v: torch.Tensor,
+        bias: torch.Tensor,
+        l: int,
+        left_flank: torch.Tensor,
+        right_flank: torch.Tensor,
+    ) -> torch.Tensor:
+        if x_acgt.ndim != 3 or x_acgt.shape[1] != 4:
+            raise ValueError(f"Expected (B, 4, L) tensor, got {tuple(x_acgt.shape)}.")
+        bsz, _, seq_len = x_acgt.shape
+        seqs_agct = acgt_onehot_to_seqs(x_acgt)  # (B, L)
+
+        l_left = int(left_flank.numel())
+        l_right = int(right_flank.numel())
+        parts = []
+        if l_left > 0:
+            parts.append(left_flank.unsqueeze(0).expand(bsz, -1))
+        parts.append(seqs_agct)
+        if l_right > 0:
+            parts.append(right_flank.unsqueeze(0).expand(bsz, -1))
+        full_seqs = torch.cat(parts, dim=1) if len(parts) > 1 else seqs_agct
+
+        ref_lmers = extract_ref_lmers(full_seqs, l=l)  # (B, L_tot) int32
+        scores = v[ref_lmers[:, l - 1 :].long()].sum(dim=1, keepdim=True) + bias
+
+        ctx.save_for_backward(ref_lmers, v)
+        ctx.l = l
+        ctx.seq_len = seq_len
+        ctx.l_left = l_left
+        return scores
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        ref_lmers, v = ctx.saved_tensors
+        l = ctx.l
+        seq_len = ctx.seq_len
+        l_left = ctx.l_left
+        bsz, l_tot = ref_lmers.shape
+
+        # Accumulate dS / dX in AGCT channel order: (B, 4, L)
+        grad_agct = torch.zeros((bsz, 4, seq_len), dtype=v.dtype, device=v.device)
+        cand = torch.arange(4, dtype=torch.int32, device=v.device)  # (4,)
+
+        for j in range(l):
+            # Mutable pos p maps to window end t = l_left + p + j
+            # Valid when l - 1 <= l_left + p + j <= l_tot - 1
+            p_start = max(0, (l - 1) - l_left - j)
+            p_end = min(seq_len, l_tot - l_left - j)
+            if p_start >= p_end:
+                continue
+            t_start = l_left + p_start + j
+            t_end = l_left + p_end + j
+            win = ref_lmers[:, t_start:t_end]  # (B, P)
+            shift = 2 * j
+            clear_mask = ~(3 << shift)
+            cleared = win & clear_mask  # (B, P)
+            mut_codes = cleared.unsqueeze(1) | (cand.view(1, 4, 1) << shift)  # (B, 4, P)
+            grad_agct[:, :, p_start:p_end] += v[mut_codes.long()]
+
+        # Convert channel order AGCT -> ACGT via involution [0, 2, 1, 3]
+        perm = torch.tensor(AGCT_TO_ACGT, dtype=torch.long, device=v.device)
+        grad_acgt = grad_agct[:, perm, :] * grad_output.to(v.dtype).unsqueeze(-1)
+        return grad_acgt.to(grad_output.dtype), None, None, None, None, None
+
+
+class AdditiveLmerOracle(nn.Module):
+    """Differentiable tangermeme/ledidi-compatible wrapper around an l-mer lookup table v."""
+
+    def __init__(
+        self,
+        v: torch.Tensor | np.ndarray,
+        bias: float = 0.0,
+        l: int = 11,
+        left_flank: str | torch.Tensor | None = None,
+        right_flank: str | torch.Tensor | None = None,
+    ):
+        super().__init__()
+        v_t = torch.as_tensor(v, dtype=torch.float32).clone()
+        if v_t.numel() != (1 << (2 * l)):
+            raise ValueError(f"Expected v.numel() == {1 << (2*l)}, got {v_t.numel()}.")
+        self.l = l
+        self.register_buffer("v", v_t)
+        self.register_buffer("bias", torch.tensor(float(bias), dtype=torch.float32))
+
+        lf = self._encode_flank(left_flank)
+        rf = self._encode_flank(right_flank)
+        if lf.numel() > l - 1:
+            lf = lf[-(l - 1) :].contiguous()
+        if rf.numel() > l - 1:
+            rf = rf[: l - 1].contiguous()
+        self.register_buffer("left_flank", lf)
+        self.register_buffer("right_flank", rf)
+
+    @staticmethod
+    def _encode_flank(flank: str | torch.Tensor | None) -> torch.Tensor:
+        if flank is None:
+            return torch.empty((0,), dtype=torch.long)
+        if isinstance(flank, str):
+            if len(flank) == 0:
+                return torch.empty((0,), dtype=torch.long)
+            return torch.as_tensor(encode_seq(flank), dtype=torch.long)
+        return flank.detach().to(dtype=torch.long).clone()
+
+    def forward(self, x_acgt: torch.Tensor) -> torch.Tensor:
+        return _AdditiveLmerFn.apply(
+            x_acgt, self.v, self.bias, self.l, self.left_flank, self.right_flank
+        )
