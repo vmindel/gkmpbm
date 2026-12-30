@@ -53,18 +53,25 @@ def main() -> None:
         f"any_viol={100*aud_1x['any_violation_rate']:.2f}%"
     )
 
-    # 2. Constrained synthesis- & hairpin-safe Mod-uPBM array (0.0% homopolymer >=4 & stem >=6 bp)
-    t0 = time.perf_counter()
-    probes_safe = design_constrained_mod_upbm_probes(
-        n_probes=n_safe, var_len=25, order=7, max_homopolymer=3, stem_len=6, seed=42
-    )
-    aud_safe = audit_pbm_probes(probes_safe, alphabet=MOD_5MC_ALPHABET, comp=MOD_5MC_COMP, var_start=3, var_end=28)
-    print(
-        f"[2] Constrained safe base-6 ({time.perf_counter() - t0:.2f}s): n={len(probes_safe):,} probes | "
-        f"homo>=4={100*aud_safe['homopolymer_ge4_rate']:.2f}%, "
-        f"stem>=6bp={100*aud_safe['internal_stem_ge6bp_rate']:.2f}% | "
-        f"valid 6-mer cov={100*aud_safe['k6_valid_coverage_frac']:.2f}% (min={aud_safe['k6_valid_nonpal_min']})"
-    )
+    # 2. Hazard-repaired Mod-uPBM array. Hazards (runs >= 4, stems >= 6 bp) can be judged two ways:
+    #    on the alphabet symbols (default: GWGW is not a run), or on the chemical bases of the
+    #    synthesised strand (M is a cytosine, W is a guanine: GWGW is four guanines).
+    #    The audit always reports both, so you can see what each choice leaves behind.
+    safe_by_identity: dict[str, list[str]] = {}
+    for identity, iters in (("symbol", 12), ("chemical", 60)):
+        t0 = time.perf_counter()
+        safe_by_identity[identity], rep = design_constrained_mod_upbm_probes(
+            n_probes=n_safe, var_len=25, order=7, max_homopolymer=3, stem_len=6, seed=42,
+            hazard_identity=identity, max_repair_iters=iters, return_report=True,
+        )
+        print(
+            f"[2] Repaired base-6, hazard_identity={identity!r} ({time.perf_counter() - t0:.2f}s): n={len(safe_by_identity[identity]):,} | "
+            f"symbol level: run>=4 {100*rep['symbol_homopolymer_violation_rate']:.2f}%, stem>=6bp {100*rep['symbol_internal_stem_violation_rate']:.2f}% | "
+            f"chemical level: run>=4 {100*rep['chem_homopolymer_violation_rate']:.2f}% (G-run {100*rep['chem_G_run_ge4_rate']:.2f}%), "
+            f"stem>=6bp {100*rep['chem_internal_stem_violation_rate']:.2f}%, GC {100*rep['chem_gc_frac']:.1f}% | "
+            f"valid 6-mer cov={100*rep['k6_valid_coverage_frac']:.2f}% (min={rep['k6_valid_nonpal_min']}), "
+            f"valid 7-mers on no probe: {rep['k7_valid_uncovered_nonpal']:,} of {rep['k7_valid_total_nonpal']:,}"
+        )
 
     # 3. Pilot-to-Focused 4-letter DNA PBM library via flat KL-Boltzmann DP
     rng = np.random.default_rng(123)
@@ -137,7 +144,8 @@ def main() -> None:
     print(
         f"[4] Focused KL-Boltzmann 5mC Mod-uPBM (q=6, l={l_mod}): n={len(focused_mod_probes):,} probes "
         f"(len={len(focused_mod_probes[0])}) | excess_KL={cal_mod['excess_kl_nats']:.2f} nats | "
-        f"homo>=4={100*aud_fmod['homopolymer_violation_rate']:.2f}% | "
+        f"homo>=4={100*aud_fmod['homopolymer_violation_rate']:.2f}% (chemical level: {100*aud_fmod['chem_homopolymer_violation_rate']:.2f}%; "
+        f"pass hazard_identity='chemical' to forbid those too) | "
         f"CTTCMG/CWGAAG motif fraction={100*mod_hit_rate:.1f}%"
     )
 
@@ -146,7 +154,8 @@ def main() -> None:
         out.mkdir(parents=True, exist_ok=True)
         for fname, plist in [
             ("mod_upbm_eulerian_1x.csv", probes_1x),
-            ("mod_upbm_safe.csv", probes_safe),
+            ("mod_upbm_safe.csv", safe_by_identity["symbol"]),
+            ("mod_upbm_safe_chemical.csv", safe_by_identity["chemical"]),
             ("focused_dna_pbm.csv", focused_probes),
             ("focused_mod_upbm_5mc.csv", focused_mod_probes),
         ]:

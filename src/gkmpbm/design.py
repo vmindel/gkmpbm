@@ -34,6 +34,7 @@ Capabilities:
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -453,10 +454,17 @@ def _prepare_flat_dp(
     right_flank: str | None,
     pos_weights: np.ndarray | torch.Tensor | None = None,
     right_flank_weight: float | Sequence[float] | None = None,
+    forbidden_init_states: np.ndarray | torch.Tensor | None = None,
+    forbidden_term_states: np.ndarray | torch.Tensor | None = None,
     device: torch.device | str | None,
     dtype: torch.dtype = torch.float64,
 ) -> dict[str, object]:
-    """Assemble edge weights, positional/multi-zone weights, initial weights, and terminal potentials."""
+    """Assemble edge weights, positional/multi-zone weights, initial weights, and terminal potentials.
+
+    ``forbidden_init_states`` / ``forbidden_term_states`` are optional (4^(l-1),) boolean masks over the
+    first / last (l-1)-mer of the designed region. They only remove sequences (no scoring), which is how
+    hazards that span the junction with a fixed flank shorter than l-1 bases are excluded.
+    """
     if isinstance(v, torch.Tensor):
         dev = v.device if device is None else torch.device(device)
         v_raw = v.to(device=dev, dtype=dtype)
@@ -634,6 +642,17 @@ def _prepare_flat_dp(
     if has_right and forb_mask is not None:
         term_w = torch.where(term_forb, torch.full_like(term_w, float("-inf")), term_w)
 
+    if forbidden_init_states is not None:
+        fi_t = torch.as_tensor(forbidden_init_states, dtype=torch.bool, device=dev).reshape(-1)
+        if fi_t.numel() != n_states:
+            raise ValueError(f"forbidden_init_states must have 4^(l-1)={n_states} entries, got {fi_t.numel()}.")
+        init_w = torch.where(fi_t, torch.full_like(init_w, float("-inf")), init_w)
+    if forbidden_term_states is not None:
+        ft_t = torch.as_tensor(forbidden_term_states, dtype=torch.bool, device=dev).reshape(-1)
+        if ft_t.numel() != n_states:
+            raise ValueError(f"forbidden_term_states must have 4^(l-1)={n_states} entries, got {ft_t.numel()}.")
+        term_w = torch.where(ft_t, torch.full_like(term_w, float("-inf")), term_w)
+
     return {
         "l": l,
         "length": int(length),
@@ -702,6 +721,8 @@ def flat_debruijn_viterbi(
     right_flank: str | None = None,
     pos_weights: np.ndarray | torch.Tensor | None = None,
     right_flank_weight: float | Sequence[float] | None = None,
+    forbidden_init_states: np.ndarray | torch.Tensor | None = None,
+    forbidden_term_states: np.ndarray | torch.Tensor | None = None,
     pure_v_objective: bool = True,
     device: torch.device | str | None = None,
 ) -> tuple[float, str]:
@@ -719,6 +740,8 @@ def flat_debruijn_viterbi(
         right_flank=right_flank,
         pos_weights=pos_weights,
         right_flank_weight=right_flank_weight,
+        forbidden_init_states=forbidden_init_states,
+        forbidden_term_states=forbidden_term_states,
         device=device,
         dtype=torch.float64,
     )
@@ -823,6 +846,8 @@ def flat_debruijn_moments(
     right_flank: str | None = None,
     pos_weights: np.ndarray | torch.Tensor | None = None,
     right_flank_weight: float | Sequence[float] | None = None,
+    forbidden_init_states: np.ndarray | torch.Tensor | None = None,
+    forbidden_term_states: np.ndarray | torch.Tensor | None = None,
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float64,
 ) -> dict[str, float]:
@@ -838,6 +863,8 @@ def flat_debruijn_moments(
         right_flank=right_flank,
         pos_weights=pos_weights,
         right_flank_weight=right_flank_weight,
+        forbidden_init_states=forbidden_init_states,
+        forbidden_term_states=forbidden_term_states,
         device=device,
         dtype=dtype,
     )
@@ -993,6 +1020,8 @@ def flat_debruijn_boltzmann_sample(
     right_flank: str | None = None,
     pos_weights: np.ndarray | torch.Tensor | None = None,
     right_flank_weight: float | Sequence[float] | None = None,
+    forbidden_init_states: np.ndarray | torch.Tensor | None = None,
+    forbidden_term_states: np.ndarray | torch.Tensor | None = None,
     seed: int = 0,
     batch_size: int = 25_000,
     device: torch.device | str | None = None,
@@ -1012,6 +1041,8 @@ def flat_debruijn_boltzmann_sample(
         right_flank=right_flank,
         pos_weights=pos_weights,
         right_flank_weight=right_flank_weight,
+        forbidden_init_states=forbidden_init_states,
+        forbidden_term_states=forbidden_term_states,
         device=device,
         dtype=torch.float64,
     )
@@ -1140,6 +1171,8 @@ def calibrate_boltzmann_tilt(
     right_flank: str | None = None,
     pos_weights: np.ndarray | torch.Tensor | None = None,
     right_flank_weight: float | Sequence[float] | None = None,
+    forbidden_init_states: np.ndarray | torch.Tensor | None = None,
+    forbidden_term_states: np.ndarray | torch.Tensor | None = None,
     tol: float = 1e-3,
     max_iter: int = 18,
     device: torch.device | str | None = None,
@@ -1180,6 +1213,8 @@ def calibrate_boltzmann_tilt(
             right_flank=right_flank,
             pos_weights=pos_weights,
             right_flank_weight=right_flank_weight,
+            forbidden_init_states=forbidden_init_states,
+            forbidden_term_states=forbidden_term_states,
             device=device,
             dtype=search_dtype if eval_dtype is None else eval_dtype,
         )
@@ -1293,6 +1328,7 @@ def calibrate_boltzmann_tilt(
                 "mu_gc": float(mu0_f64),
                 "base_kl_p0_nats": base_kl_f64,
                 "excess_kl_nats": 0.0,
+                "reached_target": True,
                 **r0_f64,
             }
 
@@ -1306,6 +1342,7 @@ def calibrate_boltzmann_tilt(
             b_lo, mu_lo, r_lo = b_hi, mu_hi, r_hi
             b_hi = min(8192.0, b_hi * 2.0)
             mu_hi, r_hi = _solve_gc(b_hi)
+        kl_reachable = bool(r_hi["kl_p0_nats"] >= kl_target - kl_tol)
 
         best_b, best_mu, best_r = (
             (b_lo, mu_lo, r_lo)
@@ -1338,11 +1375,24 @@ def calibrate_boltzmann_tilt(
         _, r0_f64 = _finalize_f64(0.0, mu0)
         base_kl_f64 = float(r0_f64["kl_p0_nats"])
         best_mu_f64, best_r_f64 = _finalize_f64(best_b, best_mu)
+        excess_f64 = max(0.0, float(best_r_f64["kl_p0_nats"] - base_kl_f64))
+        if not kl_reachable:
+            what = "target_excess_kl_nats" if target_excess_kl_nats is not None else "target_kl_nats"
+            asked = float(target_excess_kl_nats) if target_excess_kl_nats is not None else float(target_kl_nats)
+            got = excess_f64 if target_excess_kl_nats is not None else float(best_r_f64["kl_p0_nats"])
+            warnings.warn(
+                f"{what}={asked:g} nats is not reachable for this table, length and constraints: the tilt "
+                f"saturated at beta={best_b:g} with {got:.4g} nats (the distribution has collapsed onto the "
+                "highest-scoring allowed sequences). Returning that saturated solution; lower the target.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return {
             "beta": float(best_b),
             "mu_gc": float(best_mu_f64),
             "base_kl_p0_nats": base_kl_f64,
-            "excess_kl_nats": max(0.0, float(best_r_f64["kl_p0_nats"] - base_kl_f64)),
+            "excess_kl_nats": excess_f64,
+            "reached_target": kl_reachable,
             **best_r_f64,
         }
 
@@ -1350,7 +1400,7 @@ def calibrate_boltzmann_tilt(
         assert beta is not None
         mu_star, _ = _solve_gc(float(beta))
         mu_f64, mom_f64 = _finalize_f64(float(beta), mu_star)
-        return {"beta": float(beta), "mu_gc": float(mu_f64), **mom_f64}
+        return {"beta": float(beta), "mu_gc": float(mu_f64), "reached_target": True, **mom_f64}
 
     # Outer monotone solve on beta for target_score (with inner GC lock)
     score_tol = tol * max(1.0, abs(float(target_score)))
@@ -1358,7 +1408,7 @@ def calibrate_boltzmann_tilt(
     mu_cur, res_cur = _solve_gc(b_cur)
     if abs(res_cur["mean_score"] - target_score) <= score_tol:
         mu_f64, res_f64 = _finalize_f64(b_cur, mu_cur)
-        return {"beta": b_cur, "mu_gc": mu_f64, **res_f64}
+        return {"beta": b_cur, "mu_gc": mu_f64, "reached_target": True, **res_f64}
 
     if res_cur["mean_score"] < target_score:
         b_lo, mu_lo, r_lo = b_cur, mu_cur, res_cur
@@ -1405,5 +1455,21 @@ def calibrate_boltzmann_tilt(
         else:
             b_hi, mu_hi, r_hi = cand_b, cand_mu, cand_r
 
+    score_reachable = bool(
+        r_lo["mean_score"] - score_tol <= target_score <= r_hi["mean_score"] + score_tol
+    ) or abs(best_r["mean_score"] - target_score) <= score_tol
     best_mu_f64, best_r_f64 = _finalize_f64(best_b, best_mu)
-    return {"beta": float(best_b), "mu_gc": float(best_mu_f64), **best_r_f64}
+    if not score_reachable:
+        warnings.warn(
+            f"target_score={float(target_score):g} is not reachable for this table, length and constraints: "
+            f"the tilt saturated at beta={best_b:g} with mean score {best_r_f64['mean_score']:.4g}. "
+            "Returning that saturated solution.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return {
+        "beta": float(best_b),
+        "mu_gc": float(best_mu_f64),
+        "reached_target": score_reachable,
+        **best_r_f64,
+    }

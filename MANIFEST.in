@@ -1,0 +1,8 @@
+# Source distribution contents, stated explicitly.
+include LICENSE README.md TECHNICAL.md CHANGELOG.md
+include docs/*.md
+recursive-include examples *.py
+recursive-include tests *.py
+# The benchmark walkthrough PDF (3 MB) stays in the repository only.
+exclude docs/*.pdf
+global-exclude __pycache__ *.py[cod] ._* .DS_Store

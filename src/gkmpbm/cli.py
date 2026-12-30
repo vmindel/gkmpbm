@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Sequence
 
 import pandas as pd
-import torch
 
-from .lmer_table import PrimalGkmModel
+from .lmer_table import BASIS_MODES, PrimalGkmModel, load_checkpoint
 from .pbm import (
     DNA4_ALPHABET,
     DNA4_COMP,
+    HAZARD_IDENTITIES,
     MOD_5MC_ALPHABET,
     MOD_5MC_COMP,
     OccupancyGkmModel,
@@ -42,16 +42,27 @@ def _resolve_comp(alphabet: str, comp_arg: str | None) -> tuple[int, ...]:
     )
 
 
+# Each model type has its own penalty scale, so --lam has no single sensible default.
+_DEFAULT_LAM_OCCUPANCY = 200.0   # OccupancyGkmModel.fit: weight decay on w (y is standardised by default)
+_DEFAULT_LAM_LINEAR = 1e4        # QaryPrimalGkmModel.fit_ridge: ridge penalty of the linear solve
+
+
 def _load_any_model(path: str | Path, device: str | None = None):
-    ck = torch.load(Path(path), map_location="cpu", weights_only=False)
+    """Read a checkpoint once (tensors and plain values only) and build the model class it names."""
+    ck = load_checkpoint(path)
     cls_name = ck.get("model_class")
-    if cls_name == "OccupancyGkmModel":
-        return OccupancyGkmModel.load(path, device=device)
-    if cls_name == "QaryPrimalGkmModel":
-        return QaryPrimalGkmModel.load(path, device=device)
-    if cls_name == "PrimalGkmModel":
-        return PrimalGkmModel.load(path, device=device)
-    raise ValueError(f"Unrecognized model_class {cls_name!r} in {path}.")
+    classes = {
+        "OccupancyGkmModel": OccupancyGkmModel,
+        "QaryPrimalGkmModel": QaryPrimalGkmModel,
+        "PrimalGkmModel": PrimalGkmModel,
+    }
+    if cls_name not in classes:
+        raise ValueError(f"Unrecognized model_class {cls_name!r} in {path}.")
+    return classes[cls_name].load(ck, device=device)
+
+
+def _parse_kmer_sizes(arg: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in arg.split(",") if x.strip())
 
 
 def _read_table(path: str | Path) -> pd.DataFrame:
@@ -99,6 +110,9 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
             clamp_5p=args.clamp_5p,
             clamp_3p=args.clamp_3p,
             seed=args.seed,
+            hazard_identity=args.hazard_identity,
+            chem_map=args.chem_map,
+            max_repair_iters=args.max_repair_iters,
         )
         if args.primer_3p:
             probes = [f"{s}{args.primer_3p}" for s in probes]
@@ -115,6 +129,8 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
         max_homopolymer=args.max_homopolymer,
         stem_len=args.stem_len,
         min_loop=args.min_loop,
+        kmer_sizes=(args.order - 1, args.order),
+        chem_map=args.chem_map,
     )
     print(f"Wrote {len(probes):,} probes to {args.out}")
     print(json.dumps(stats, indent=2))
@@ -143,6 +159,8 @@ def _cmd_audit(args: argparse.Namespace) -> None:
         max_homopolymer=args.max_homopolymer,
         stem_len=args.stem_len,
         min_loop=args.min_loop,
+        kmer_sizes=_parse_kmer_sizes(args.kmer_sizes),
+        chem_map=args.chem_map,
     )
     print(json.dumps(stats, indent=2))
 
@@ -159,15 +177,17 @@ def _cmd_fit(args: argparse.Namespace) -> None:
     y = df[args.y_col].to_numpy(dtype="float32")
 
     if args.linear:
+        lam = _DEFAULT_LAM_LINEAR if args.lam is None else args.lam
         model = QaryPrimalGkmModel(
-            q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, device=args.device
+            q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, basis_mode=args.basis_mode, device=args.device
         )
-        info = model.fit_ridge(seqs, y, lam=args.lam)
+        info = model.fit_ridge(seqs, y, lam=lam)
     else:
+        lam = _DEFAULT_LAM_OCCUPANCY if args.lam is None else args.lam
         model = OccupancyGkmModel(
-            q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, device=args.device
+            q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, basis_mode=args.basis_mode, device=args.device
         )
-        info = model.fit(seqs, y, lam=args.lam, n_steps=args.steps)
+        info = model.fit(seqs, y, lam=lam, n_steps=args.steps, standardize_y=not args.no_standardize_y)
 
     print(f"Fit complete ({model.__class__.__name__}, q={q}, l={args.l}, k={args.k}): {json.dumps(info)}")
     if args.save_model:
@@ -204,9 +224,12 @@ def _cmd_design_focused(args: argparse.Namespace) -> None:
     else:
         max_hp = int(args.max_homopolymer)
 
-    if model_q != 4 and args.gc is not None:
-        print(f"Note: --gc={args.gc} is only applied to 4-letter ACGT DNA; ignored for q={model_q}.")
-    target_gc = args.gc if model_q == 4 else None
+    if args.gc is None:
+        target_gc: float | str | None = "auto"   # 0.5 for ACGT DNA, no GC target otherwise
+    elif args.gc < 0:
+        target_gc = None
+    else:
+        target_gc = float(args.gc)               # an explicit value on a non-DNA alphabet is an error
 
     probes, cal = design_focused_pbm_probes(
         model,
@@ -223,6 +246,8 @@ def _cmd_design_focused(args: argparse.Namespace) -> None:
         sharpen_cap_mult=args.sharpen_cap,
         seed=args.seed,
         device=args.device,
+        hazard_identity=args.hazard_identity,
+        chem_map=args.chem_map,
     )
     _write_probes_csv(probes, args.out, prefix="focused")
     print(f"Wrote {len(probes):,} focused probes to {args.out}")
@@ -250,6 +275,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_du.add_argument("--clamp-3p", default="GCG")
     p_du.add_argument("--primer-3p", default="")
     p_du.add_argument("--seed", type=int, default=42)
+    p_du.add_argument("--hazard-identity", choices=HAZARD_IDENTITIES, default="symbol", help="Judge homopolymer/stem hazards on alphabet symbols ('symbol', default) or on the chemical bases of the synthesised strand ('chemical'; see --chem-map).")
+    p_du.add_argument("--chem-map", default=None, help="One chemical base per alphabet symbol, e.g. ACCGGT for ACMWGT (the default for that alphabet: M is a cytosine, W is a guanine).")
+    p_du.add_argument(
+        "--max-repair-iters",
+        type=int,
+        default=12,
+        help="Substitution attempts per violating probe in constrained mode (raise it for --hazard-identity chemical).",
+    )
     p_du.add_argument("--out", required=True)
     p_du.set_defaults(func=_cmd_design_universal)
 
@@ -263,6 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--max-homopolymer", type=int, default=3)
     p_au.add_argument("--stem-len", type=int, default=6)
     p_au.add_argument("--min-loop", type=int, default=3)
+    p_au.add_argument("--kmer-sizes", default="6,7", help="Comma-separated k values for the coverage statistics.")
+    p_au.add_argument("--chem-map", default=None, help="One chemical base per alphabet symbol, e.g. ACCGGT for ACMWGT (the default for that alphabet: M is a cytosine, W is a guanine). The audit always reports both symbol-level and chemical-level hazard rates.")
     p_au.set_defaults(func=_cmd_audit)
 
     p_ft = sub.add_parser("fit", help="Fit OccupancyGkmModel (or linear QaryPrimalGkmModel) on PBM CSV.")
@@ -275,9 +310,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_ft.add_argument("--comp", default=None)
     p_ft.add_argument("--l", type=int, default=11)
     p_ft.add_argument("--k", type=int, default=7)
-    p_ft.add_argument("--lam", type=float, default=200.0)
+    p_ft.add_argument(
+        "--lam",
+        type=float,
+        default=None,
+        help=(
+            "Penalty strength; its scale depends on the model. Default 200 for the occupancy model "
+            "(weight decay on the gapped k-mer weights) and 1e4 with --linear (ridge penalty)."
+        ),
+    )
     p_ft.add_argument("--steps", type=int, default=320)
     p_ft.add_argument("--linear", action="store_true")
+    p_ft.add_argument(
+        "--basis-mode",
+        choices=BASIS_MODES + ("span_anchored",),
+        default="span_anchored",
+        help=(
+            "Gapped k-mer template set: gkm (all), left_anchored (first position kept) or full_span (first "
+            "and last kept). The legacy name span_anchored means left_anchored for ACGT DNA and full_span "
+            "for other alphabets."
+        ),
+    )
+    p_ft.add_argument(
+        "--no-standardize-y",
+        action="store_true",
+        help="Occupancy model only: fit y in its raw units instead of standardising it first (legacy behaviour).",
+    )
     p_ft.add_argument("--device", default=None)
     p_ft.add_argument("--save-model", default=None)
     p_ft.add_argument("--out-preds", default=None)
@@ -293,7 +351,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_df.add_argument("--n-probes", type=int, default=10000)
     p_df.add_argument("--var-len", type=int, default=36)
     p_df.add_argument("--kl-nats", type=float, default=5.0)
-    p_df.add_argument("--gc", type=float, default=0.50, help="Target GC fraction (used for q=4 ACGT DNA).")
+    p_df.add_argument(
+        "--gc",
+        type=float,
+        default=None,
+        help=(
+            "Target GC fraction. Default: 0.5 for 4-letter ACGT DNA, none for other alphabets. GC targeting "
+            "exists for ACGT only (an explicit value with another alphabet is an error); -1 disables it."
+        ),
+    )
     p_df.add_argument(
         "--max-homopolymer",
         type=int,
@@ -308,6 +374,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_df.add_argument("--sharpen-cap", type=float, default=4.0)
     p_df.add_argument("--seed", type=int, default=42)
     p_df.add_argument("--device", default=None)
+    p_df.add_argument("--hazard-identity", choices=HAZARD_IDENTITIES, default="symbol", help="Judge homopolymer/stem hazards on alphabet symbols ('symbol', default) or on the chemical bases of the synthesised strand ('chemical'; see --chem-map).")
+    p_df.add_argument("--chem-map", default=None, help="One chemical base per alphabet symbol, e.g. ACCGGT for ACMWGT (the default for that alphabet: M is a cytosine, W is a guanine).")
     p_df.add_argument("--out", required=True)
     p_df.set_defaults(func=_cmd_design_focused)
 

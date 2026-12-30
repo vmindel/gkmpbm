@@ -1,0 +1,164 @@
+# Changelog
+
+## 0.2.0
+
+A review-driven release: fitting no longer depends on the units of the response, array design
+checks hazards across flank junctions and can judge them on chemical bases, short-motif scoring is
+exact, and the GPU path is faster and lighter. Checkpoints written by 0.1.0 load unchanged and give
+identical predictions.
+
+Unless stated otherwise, numbers below were measured with the package's own synthetic generators
+on an NVIDIA A40 and on 4 CPU threads. They show that the code does what it says. A check on the
+real ETS1 and EGR1 arrays is summarised under "Checked on real data" and in the README.
+
+### Changes that alter results or defaults — read these first
+
+1. **`OccupancyGkmModel.fit` standardises the response** (`standardize_y=True`). The fit is done on
+   `(y − mean) / sd`; `c0` and `c1` are converted back and stored in your units.
+   * Before: the same data in different units gave different models (held-out r at `l=11, k=7`:
+     0.962 for `y`, 0.684 for `1000·y + 500`, 0.856 for `y / 100`).
+   * Now: 0.965 for all three. `lam` has one meaning whatever the units; the default 200 was within
+     0.005 of the best value in a sweep from 50 to 800.
+   * Fits of data that happened to be on a unit scale change slightly (0.962 → 0.965 above).
+   * To reproduce an earlier fit exactly: `standardize_y=False` (and `warm_start_ridge=False` for
+     non-DNA alphabets).
+2. **The ridge warm start is on for every alphabet** (`warm_start_ridge=None`). It used to be
+   skipped for non-DNA alphabets.
+   * 5mC demo data, `l=8, k=5`: held-out r 0.904 → 0.940 (plain linear ridge: 0.924).
+   * Side effect for non-DNA models: `c0` is now the intercept at zero occupancy rather than
+     roughly the background level, as it always was on the DNA path. `score_short_motifs` and the
+     `single_site_pred` column of `top_lmers` therefore sit on a lower absolute level than in
+     0.1.0. Compare them with empirical medians by rank or correlation, not by level.
+3. **`score_short_motifs` is exact for every motif length.** 0.1.0 sampled 64 random flanks
+   whenever `(l − m + 1) · q^(l − m) > 4096`; for 6-mers at `l=11` that had a rank correlation of
+   0.77 with the exact answer and gave a motif and its reverse complement different scores. Scores
+   in that regime change; scores that were already exact are unchanged (to 2e-7).
+4. **Integer inputs are digit codes in alphabet order on both code paths**: `0,1,2,3 = A,C,G,T`.
+   On the DNA path 0.1.0 rejected NumPy arrays with an `AttributeError` and silently read integer
+   tensors in its internal `A,G,C,T` order, so a tensor and the strings it encoded gave unrelated
+   predictions (r = 0.05). Strings are unaffected. Out-of-range codes and non-integer arrays now
+   raise.
+5. **`design_focused_pbm_probes`**
+   * The DNA path now excludes runs and forbidden patterns that form across the junction with
+     `clamp_5p` and `clamp_3p + primer_3p` (the base-q path already did). With flanks and rules
+     set, the same seed gives different probes than 0.1.0.
+   * A raw `4^l` table passed with `alphabet="ACGT"` is read in ACGT order. Without `alphabet` it
+     is read in the internal order of `model.v`, as before.
+   * `target_gc` defaults to `"auto"`: 0.5 for `ACGT` (as before), none otherwise. A numeric
+     `target_gc` or a `p0` with a non-DNA alphabet now raises instead of being ignored.
+   * An unreachable `target_excess_kl_nats` returns the saturated solution with a `RuntimeWarning`
+     and `reached_target=False` instead of silently returning β at its search limit.
+6. **`audit_pbm_probes` keys.** Keys that name a threshold are named after the threshold actually
+   used: with `max_homopolymer=4` the key is `homopolymer_ge5_rate`, not `homopolymer_ge4_rate`.
+   With the default thresholds every 0.1.0 key is still present with the same value.
+7. **`BiophysicalPwmBaseline.fit`** calibrates on a random subsample instead of the first 16,384
+   rows, and standardises the response.
+8. **Projection routing.** At `l ≥ 11` the adjoint projection uses the new shared-partial-sum
+   projector instead of the Triton kernel. Results agree to float32 rounding.
+9. **Packaging.** Version 0.2.0; `license = "MIT"` (PEP 639), which needs `setuptools >= 77` to
+   build; explicit `MANIFEST.in` (the 3 MB walkthrough PDF stays in the repository, not in the
+   source distribution).
+
+### Added
+
+* **Chemical-identity hazard rules** ([docs/HAZARDS.md](docs/HAZARDS.md)).
+  * `hazard_identity="symbol" | "chemical"` and `chem_map` on
+    `design_constrained_mod_upbm_probes`, `design_focused_pbm_probes` and
+    `build_qary_forbidden_mask`. The default is `"symbol"`: existing designs are unchanged.
+  * `audit_pbm_probes` reports both readings (`symbol_*`, `chem_*`, per-base run rates,
+    `chem_gc_frac`, `chem_gc_frac_var`) and coverage of the k-mers each rule allows
+    (`k{K}_valid_*`, `k{K}_chem_valid_*`) for any `kmer_sizes`.
+  * `design_constrained_mod_upbm_probes(..., max_repair_iters=12, return_report=True)`: the
+    function re-counts hazards on the finished array, warns if any remain, and can return the
+    audit.
+  * `ChemIdentity`, `resolve_chem_identity`, `DEFAULT_CHEM_MAPS`, `HAZARD_IDENTITIES`.
+  * CLI: `--hazard-identity`, `--chem-map`, `--max-repair-iters`, `audit --kmer-sizes`.
+* **Explicit template sets on both code paths**: `basis_mode="gkm" | "left_anchored" |
+  "full_span"`. The legacy `"span_anchored"` keeps its historical meaning on each path
+  (`left_anchored` for DNA, `full_span` for base-q); models and checkpoints record the explicit
+  name. CLI: `fit --basis-mode`.
+* **`gkmpbm.projection`**: `SubsetSumProjector`, an exact forward/adjoint pair for any alphabet,
+  device and float type, and `short_motif_marginals`.
+* **`fit` returns** `train_mse`, `train_r` (full training set, final parameters), `y_center`,
+  `y_scale` next to `final_mse` (last mini-batch).
+* **`load_checkpoint`**: checkpoints are read with `torch.load(..., weights_only=True)`. Every
+  `load` accepts a path or an already-loaded dict.
+* **Warnings instead of silence**: unreachable KL target, `predict` on a probe length other than
+  the fitted one (positional profile interpolated), repair that did not converge, runs left in a
+  focused design by fixed flanks (`full_probe_run_violation_rate`).
+* **CLI**: `fit --no-standardize-y`; `fit --lam` defaults per model type (200 occupancy, 10,000
+  linear) and says so; `design-focused --gc` defaults to automatic.
+* **Tests**: 5 → 45, covering projections against brute force, the Triton route against the
+  projector, unit invariance with a control, input conventions, exact short-motif scores, both
+  dynamic programs and samplers against brute force including junctions, hazard rules at both
+  levels, checkpoints from 0.1.0, and the CLI.
+
+### Fixed
+
+* Dependence of the fit on the units of `y` (item 1 above).
+* Hazards formed across flank junctions in DNA focused design: 642 of 200,000 probes had a run of
+  five across the variable-region/primer junction and 12,321 contained a forbidden pattern formed
+  there; both are now 0.
+* Triton kernels were launched on PyTorch's current CUDA device rather than the tensors' device;
+  every launch is now wrapped in `torch.cuda.device(...)`, so `device="cuda:1"` is safe.
+* `predict` silently interpolated the positional profile for other probe lengths.
+* `audit_pbm_probes` built an `n_probes × n_pairs × stem_len` comparison in one piece; it is now
+  chunked (206,000 probes audited in 0.7–1.8 s).
+* `BiophysicalPwmBaseline`: calibration on the first rows of a possibly sorted file;
+  `score_short_motifs` rejected mixed-length motif lists.
+* `load_lsgkm_model` docstring described kernels the code rejects.
+* Examples split train/test at random instead of first 80% / last 20%.
+* Documentation: no Apple-GPU code path exists (CPU only on a Mac); "0% hazards" is a symbol-level
+  statement by default; cycles are independently seeded, not orthogonal; edge ordering concentrates
+  homopolymer runs into fewer probes but cannot remove them.
+
+### Performance (NVIDIA A40 unless noted)
+
+* Fit at `l=11, k=7` on 32,000 × 36 bp, 320 steps: 14.5 s → 5.2 s. Peak GPU memory of the fit:
+  0.23 GiB.
+* Fit at `l=12, k=8` on the same data: 18.9 s, 1.2 GiB (the adjoint alone took 169 ms per step with
+  the Triton kernel, 13 ms with the projector).
+* CPU fit (4 threads), 3,200 × 36 bp, 320 steps: `l=7, k=5` about 250 s → 1.6 s; `l=9, k=6` 5.0 s;
+  `l=11, k=7` 80–115 s (5.2 s on the GPU). 5mC at `l=8, k=5`, 4,800 probes: 7.7 s on CPU, 0.9 s on
+  the GPU.
+* `encode_seqs` on 500,000 × 60 bp: 3.0 s → 0.10 s.
+* l-mer packing of 500,000 × 60 bp at `l=11`: peak 2.24 GiB → 0.12 GiB for a 0.09 GiB table.
+* Scores of all 4,096 6-mers from an `l=11` model: 3–6 ms.
+* Focused DNA design, 10,000 probes at `l=11`: 5.6 s → 4.2 s with a GC target, 2.9 s → 2.1 s
+  without.
+
+### Reproducibility
+
+* CPU fits are bit-reproducible, and the same data in different units agree to 0.002% of the
+  response standard deviation.
+* GPU fits are not bit-identical (scatter-adds accumulate in a different order on every run), but
+  four repeated fits agree to 0.003% of the response sd or better in every setting tested, from
+  1,000-probe test fits to `l=11, k=7` with 32,000 probes, and give the same held-out correlation
+  as the CPU to four decimals.
+* This needed a fix found while testing the unit invariance: the warm start leaves `c0` and `c1`
+  at their least-squares optimum, so their first gradients are rounding noise, and Adam's first
+  step (size `lr` whatever the gradient) turned that noise into a coin flip. Repeated GPU fits, and
+  fits of the same data in other units, differed by up to 2.6% of the response sd for small fits.
+  Adam's denominator is now floored at `1e-3` for these two parameters when the response is
+  standardised; accuracy is unchanged to four decimals, and `standardize_y=False` uses the
+  optimiser exactly as before.
+
+### Checked on real data
+
+README recipes on the Afek *et al.* arrays, same random 80/20 probe split for both versions,
+held-out Pearson r (0.1.0 → 0.2.0):
+
+* ETS1 Ex-uPBM, 412,710 probes: 0.644 → 0.645; with the response rescaled to `1000·y + 500`:
+  0.250 → 0.644.
+* EGR1 Ex-uPBM, 412,710 probes: 0.785 → 0.785; rescaled: 0.425 → 0.785.
+* EGR1 Mod-uPBM, 47,061 probes: 0.620 → 0.637 (linear ridge 0.597).
+* ETS1 Mod-uPBM, 47,061 probes: 0.153 → 0.156 (linear ridge 0.142); weak for every model.
+* Fit time at 412,710 probes: 6.9–10.3 s → 3.5–5.9 s.
+
+### Not changed
+
+* The model, the loss and the default hyper-parameters (`lam`, `lr`, `n_steps`, `l`, `k`).
+* The default hazard reading (`"symbol"`) and the default template set (`"span_anchored"`).
+* Focused design still does not constrain hairpin stems.
+* The checkpoint format: 0.1.0 checkpoints load, and 0.2.0 checkpoints only add the explicit basis
+  name.

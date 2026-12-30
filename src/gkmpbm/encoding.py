@@ -62,17 +62,25 @@ def encode_seqs(
     """Encode equal-length ACGT strings into a (B, L) tensor in {0:A, 1:G, 2:C, 3:T}."""
     if isinstance(seqs, (str, bytes)):
         raise TypeError("encode_seqs expects a sequence of DNA strings, not a single str/bytes; use encode_seq.")
-    if len(seqs) == 0:
+    n = len(seqs)
+    if n == 0:
         return torch.empty((0, 0), dtype=dtype, device=device)
     length = len(seqs[0])
-    arr = np.empty((len(seqs), length), dtype=np.uint8)
-    for i, s in enumerate(seqs):
-        if len(s) != length:
-            raise ValueError(
-                f"Sequence {i} has length {len(s)}, expected {length}."
-            )
-        arr[i] = encode_seq(s)
-    return torch.as_tensor(arr, dtype=dtype, device=device)
+    lengths = np.fromiter(map(len, seqs), dtype=np.int64, count=n)
+    if not bool((lengths == length).all()):
+        i = int(np.flatnonzero(lengths != length)[0])
+        raise ValueError(f"Sequence {i} has length {int(lengths[i])}, expected {length}.")
+    try:
+        raw = np.frombuffer("".join(seqs).encode("ascii"), dtype=np.uint8)
+    except UnicodeEncodeError as exc:
+        raise ValueError("Sequences must be ASCII strings over A/C/G/T.") from exc
+    arr = _CHAR_TO_AGCT[raw].reshape(n, length)
+    if arr.size and int(arr.max()) == 255:
+        bad_i, bad_j = (int(x[0]) for x in np.nonzero(arr == 255))
+        raise ValueError(
+            f"Unsupported nucleotide {seqs[bad_i][bad_j]!r} at index {bad_j} of sequence {bad_i}; expected A/C/G/T."
+        )
+    return torch.as_tensor(arr, device=device).to(dtype)
 
 
 def decode_seq(arr: np.ndarray | torch.Tensor) -> str:
@@ -112,6 +120,38 @@ def reverse_complement_seqs(seqs_agct: torch.Tensor) -> torch.Tensor:
     return torch.flip(seqs_agct ^ 3, dims=[-1]).contiguous()
 
 
+def pack_lmers_rolling(
+    seqs: torch.Tensor,
+    q: int,
+    l: int,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Pack every sliding l-mer of (..., L) base-q digit tensors into (..., L - l + 1) integer codes.
+
+    Position 0 of each window is the most significant digit. The codes are built by ``l`` in-place
+    rolling updates, so peak memory is one output-sized buffer instead of an ``(..., W, l)`` window
+    tensor. ``dtype`` defaults to int32 when ``q**l`` fits and int64 otherwise.
+    """
+    seq_len = seqs.shape[-1]
+    if l < 1:
+        raise ValueError(f"l must be >= 1, got {l}.")
+    if seq_len < l:
+        raise ValueError(f"Sequence length {seq_len} is smaller than l={l}.")
+    if dtype is None:
+        dtype = torch.int32 if q**l <= 2**31 - 1 else torch.int64
+    if dtype == torch.int32 and q**l > 2**31 - 1:
+        raise ValueError(f"q**l = {q}**{l} does not fit in int32 l-mer codes.")
+    if seqs.dtype == torch.bool or seqs.is_floating_point():
+        raise TypeError(f"Expected an integer digit tensor, got dtype {seqs.dtype}.")
+    if torch.promote_types(seqs.dtype, dtype) != dtype:
+        seqs = seqs.to(dtype)  # e.g. int64 digits into int32 codes: in-place add needs a narrower operand
+    n_win = seq_len - l + 1
+    out = torch.zeros(seqs.shape[:-1] + (n_win,), dtype=dtype, device=seqs.device)
+    for p in range(l):
+        out.mul_(q).add_(seqs[..., p : p + n_win])
+    return out
+
+
 def extract_ref_lmers(seqs_agct: torch.Tensor, l: int = 11) -> torch.Tensor:
     """Extract rolling l-mer integer codes aligned to window end position t.
 
@@ -125,12 +165,8 @@ def extract_ref_lmers(seqs_agct: torch.Tensor, l: int = 11) -> torch.Tensor:
     seq_len = seqs_agct.shape[-1]
     if seq_len < l:
         raise ValueError(f"Sequence length {seq_len} is smaller than l={l}.")
-    s = seqs_agct.to(torch.int64)
-    windows = s.unfold(-1, l, 1)  # (..., L - l + 1, l)
-    shifts = torch.arange(2 * (l - 1), -1, -2, dtype=torch.int64, device=s.device)
-    codes = (windows << shifts).sum(dim=-1).to(torch.int32)
-    out = torch.zeros(seqs_agct.shape, dtype=torch.int32, device=s.device)
-    out[..., l - 1 :] = codes
+    out = torch.zeros(seqs_agct.shape, dtype=torch.int32, device=seqs_agct.device)
+    out[..., l - 1 :] = pack_lmers_rolling(seqs_agct, q=4, l=l, dtype=torch.int32)
     return out
 
 
@@ -166,6 +202,25 @@ def rc_lmer_table(
     rc_i32 = rc.to(torch.int32)
     _RC_TABLE_CACHE[key] = rc_i32
     return rc_i32
+
+
+_RC_TABLE_LONG_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+
+
+def rc_lmer_table_long(
+    l: int = 11,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Cached int64 copy of :func:`rc_lmer_table`, ready for use as a gather index in hot loops."""
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    key = (l, str(dev))
+    cached = _RC_TABLE_LONG_CACHE.get(key)
+    if cached is None:
+        cached = rc_lmer_table(l, device=dev).long()
+        _RC_TABLE_LONG_CACHE[key] = cached
+    return cached
 
 
 def pack_11mers_1bp(seq: str, l: int = 11) -> tuple[np.ndarray, np.ndarray]:

@@ -88,9 +88,12 @@ def main() -> None:
         l_use, k_use = (args.l, args.k) if args.l != 11 else (9, 6)
         print(f"[DEMO] Generated {len(seqs):,} synthetic Ex-uPBM probes (len={len(seqs[0])})")
 
+    # Random 80/20 split: real array files are often sorted (by intensity, by probe id, ...), so
+    # "first 80% / last 20%" would train and test on different kinds of probes.
+    order = np.random.default_rng(0).permutation(len(seqs))
     split = int(0.8 * len(seqs))
-    tr_s, te_s = seqs[:split], seqs[split:]
-    tr_y, te_y = y[:split], y[split:]
+    tr_s, te_s = [seqs[i] for i in order[:split]], [seqs[i] for i in order[split:]]
+    tr_y, te_y = y[order[:split]], y[order[split:]]
 
     model = OccupancyGkmModel(q=4, l=l_use, k=k_use)
     info = model.fit(tr_s, tr_y, lam=args.lam, n_steps=args.steps)

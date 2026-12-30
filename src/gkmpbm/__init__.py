@@ -9,13 +9,16 @@ from .design import (
     sharpen_lmer_table,
 )
 from .encoding import decode_lmer_agct
-from .lmer_table import PrimalGkmModel
+from .lmer_table import BASIS_MODES, PrimalGkmModel, load_checkpoint
 from .pbm import (
+    DEFAULT_CHEM_MAPS,
     DNA4_ALPHABET,
     DNA4_COMP,
+    HAZARD_IDENTITIES,
     MOD_5MC_ALPHABET,
     MOD_5MC_COMP,
     BiophysicalPwmBaseline,
+    ChemIdentity,
     OccupancyGkmModel,
     QaryPrimalGkmModel,
     audit_pbm_probes,
@@ -33,19 +36,24 @@ from .pbm import (
     project_qary_lmer_to_gkm,
     qary_debruijn_boltzmann_sample,
     rc_qary_lmer_table,
+    resolve_chem_identity,
     reverse_complement_qary_str,
     slice_debruijn_to_probes,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "BASIS_MODES",
+    "DEFAULT_CHEM_MAPS",
     "DNA4_ALPHABET",
     "DNA4_COMP",
+    "HAZARD_IDENTITIES",
     "MOD_5MC_ALPHABET",
     "MOD_5MC_COMP",
     "BackgroundMarkovModel",
     "BiophysicalPwmBaseline",
+    "ChemIdentity",
     "OccupancyGkmModel",
     "PrimalGkmModel",
     "QaryPrimalGkmModel",
@@ -66,10 +74,12 @@ __all__ = [
     "fit_markov_background",
     "flat_debruijn_boltzmann_sample",
     "generate_qary_eulerian_debruijn",
+    "load_checkpoint",
     "project_qary_gkm_to_lmer",
     "project_qary_lmer_to_gkm",
     "qary_debruijn_boltzmann_sample",
     "rc_qary_lmer_table",
+    "resolve_chem_identity",
     "reverse_complement_qary_str",
     "slice_debruijn_to_probes",
     "sharpen_lmer_table",

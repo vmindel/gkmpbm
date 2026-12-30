@@ -19,8 +19,11 @@ from .encoding import (
     encode_seq,
     encode_seqs,
     extract_ref_lmers,
+    pack_lmers_rolling,
     rc_lmer_table,
+    rc_lmer_table_long,
 )
+from .projection import SubsetSumProjector, get_projector, motif_codes, short_motif_marginals
 
 try:
     import triton
@@ -33,6 +36,60 @@ except Exception:  # pragma: no cover - CPU-only fallback
     _HAS_TRITON = False
 
 
+def load_checkpoint(path: str | Path) -> dict:
+    """Load a gkmpbm checkpoint without executing pickled code.
+
+    Checkpoints written by this package hold only tensors and plain Python values, so they load with
+    ``torch.load(..., weights_only=True)``; arbitrary pickles are rejected.
+    """
+    ck = torch.load(Path(path), map_location="cpu", weights_only=True)
+    if not isinstance(ck, dict):
+        raise ValueError(f"{path} is not a gkmpbm checkpoint (expected a dict, got {type(ck).__name__}).")
+    return ck
+
+
+BASIS_MODES = ("gkm", "left_anchored", "full_span")
+
+
+def resolve_basis_mode(basis_mode: str, legacy_span_anchored: str) -> str:
+    """Map a user-facing ``basis_mode`` to one of the explicit names in :data:`BASIS_MODES`.
+
+    - ``'gkm'``: all ``C(l, k)`` templates.
+    - ``'left_anchored'``: position 0 is always kept -> ``C(l-1, k-1)`` templates. This keeps exactly
+      one copy of every template shape (shifted copies removed), including compact shapes that are
+      narrower than the window, e.g. ``XXXXX...``.
+    - ``'full_span'``: positions 0 and ``l-1`` are both kept -> ``C(l-2, k-2)`` templates. Only shapes
+      that stretch across the whole window; a subset of ``'left_anchored'``.
+    - ``'span_anchored'`` (legacy name): historically meant ``'left_anchored'`` on the 2-bit DNA path
+      and ``'full_span'`` on the general base-q path. It keeps that per-path meaning, passed in as
+      ``legacy_span_anchored``, so existing fits and checkpoints are unchanged.
+    """
+    if basis_mode == "span_anchored":
+        return legacy_span_anchored
+    if basis_mode in BASIS_MODES:
+        return basis_mode
+    raise ValueError(
+        f"Unknown basis_mode={basis_mode!r}; use one of {BASIS_MODES} (or the legacy 'span_anchored')."
+    )
+
+
+def gapped_kmer_templates(l: int, k: int, basis_mode: str) -> list[tuple[int, ...]]:
+    """Return the kept-position tuples (ascending, 0 = first base) for an explicit ``basis_mode``."""
+    if not (1 <= k <= l):
+        raise ValueError(f"Expected 1 <= k <= l, got l={l}, k={k}.")
+    if basis_mode == "gkm":
+        return list(itertools.combinations(range(l), k))
+    if basis_mode == "left_anchored":
+        return [(0,) + rest for rest in itertools.combinations(range(1, l), k - 1)]
+    if basis_mode == "full_span":
+        if k == l:
+            return [tuple(range(l))]
+        if k < 2:
+            raise ValueError("basis_mode='full_span' requires k >= 2.")
+        return [(0, *mid, l - 1) for mid in itertools.combinations(range(1, l - 1), k - 2)]
+    raise ValueError(f"Unknown explicit basis_mode={basis_mode!r}; use one of {BASIS_MODES}.")
+
+
 def build_gapped_kmer_masks(
     l: int = 11,
     k: int = 7,
@@ -42,16 +99,13 @@ def build_gapped_kmer_masks(
 
     Positions are indexed 0..l-1 from MSB (shift 2*(l-1)) to LSB (shift 0).
     - basis_mode='gkm': all C(l, k) masks (330 at l=11, k=7).
-    - basis_mode='span_anchored': all C(l-1, k-1) masks anchored at pos 0 (210 at l=11, k=7).
+    - basis_mode='left_anchored': all C(l-1, k-1) masks anchored at pos 0 (210 at l=11, k=7).
+    - basis_mode='full_span': all C(l-2, k-2) masks anchored at pos 0 and l-1 (126 at l=11, k=7).
+    - basis_mode='span_anchored': legacy name; on this 2-bit DNA path it means 'left_anchored'.
     """
     if not (1 <= k <= l):
         raise ValueError(f"Expected 1 <= k <= l, got l={l}, k={k}.")
-    if basis_mode == "gkm":
-        combos = list(itertools.combinations(range(l), k))
-    elif basis_mode == "span_anchored":
-        combos = [(0,) + rest for rest in itertools.combinations(range(1, l), k - 1)]
-    else:
-        raise ValueError(f"Unknown basis_mode={basis_mode!r}; use 'gkm' or 'span_anchored'.")
+    combos = gapped_kmer_templates(l, k, resolve_basis_mode(basis_mode, "left_anchored"))
 
     n_masks = len(combos)
     n_gaps = l - k
@@ -65,6 +119,30 @@ def build_gapped_kmer_masks(
         for j, p in enumerate(gaps):
             gap_shifts[m, j] = 2 * (l - 1 - p)
     return kept_shifts, gap_shifts
+
+
+# Both Triton kernels visit every (template, l-mer) pair, so their cost grows as n_masks * 4**l; the
+# shared-partial-sum projector grows more slowly. Routing thresholds measured on an NVIDIA A40
+# (float32): the Triton adjoint wins up to l=10 (0.6 vs 4.1 ms at l=10, k=6) and loses from the
+# default l=11, k=7 upward (9-26 vs 3-7 ms; 76 vs 10 ms at l=12, k=8); the Triton forward wins up
+# to l=11 (2.1 vs 7.0 ms) and loses at l=12 (13.7 vs 9.8 ms).
+_ADJOINT_TRITON_MAX_WORK = 1 << 28
+_FORWARD_TRITON_MAX_WORK = 1 << 31
+
+# kept_shifts tensor identity -> (tensor kept alive so its id is never reused, l, projector)
+_SHIFT_PROJECTORS: dict[int, tuple[torch.Tensor, int, SubsetSumProjector]] = {}
+
+
+def _projector_for_shifts(kept_shifts: torch.Tensor, l: int) -> SubsetSumProjector:
+    """Return the cached pure-torch projector matching a ``kept_shifts`` tensor of the 2-bit DNA path."""
+    hit = _SHIFT_PROJECTORS.get(id(kept_shifts))
+    if hit is not None and hit[0] is kept_shifts and hit[1] == l:
+        return hit[2]
+    shifts = kept_shifts.detach().cpu().numpy()
+    kept_list = [tuple(int(l - 1 - (sh // 2)) for sh in row) for row in shifts]
+    proj = get_projector(4, l, kept_list)
+    _SHIFT_PROJECTORS[id(kept_shifts)] = (kept_shifts, int(l), proj)
+    return proj
 
 
 if _HAS_TRITON:
@@ -168,46 +246,51 @@ if _HAS_TRITON:
         tl.store(out_ptr + u, acc, mask=mask_u)
 
 
+def _triton_ok(t: torch.Tensor) -> bool:
+    return _HAS_TRITON and t.is_cuda and t.dtype == torch.float32
+
+
 def project_gkm_to_lmer(
     w: torch.Tensor,
     kept_shifts: torch.Tensor,
     l: int = 11,
     k: int = 7,
     rc_symmetric: bool = True,
+    projector: SubsetSumProjector | None = None,
 ) -> torch.Tensor:
-    """Compute v = S_rc M^T w in R^{4^l} from gapped k-mer weights w of shape (n_masks, 4^k)."""
+    """Compute v = S_rc M^T w in R^{4^l} from gapped k-mer weights w of shape (n_masks, 4^k).
+
+    Uses the Triton kernel for float32 CUDA tensors up to `_FORWARD_TRITON_MAX_WORK` element
+    operations, and the pure-torch shared-partial-sum projector otherwise (larger problems, CPU,
+    float64, or Triton not installed).
+    """
     n_masks, n_kmers = w.shape
     if n_kmers != (1 << (2 * k)):
         raise ValueError(f"Expected w.shape[1] == 4**k == {1 << (2*k)}, got {n_kmers}.")
     n_lmers = 1 << (2 * l)
 
-    if _HAS_TRITON and w.is_cuda and w.dtype == torch.float32:
+    if _triton_ok(w) and n_masks * n_lmers <= _FORWARD_TRITON_MAX_WORK:
         out = torch.empty((n_lmers,), dtype=torch.float32, device=w.device)
         block_u = 1024
         grid = (triton.cdiv(n_lmers, block_u),)
-        _gkm_to_lmer_kernel[grid](
-            w.contiguous(),
-            kept_shifts.contiguous(),
-            out,
-            N_LMERS=n_lmers,
-            N_MASKS=n_masks,
-            K=k,
-            KMER_STRIDE=n_kmers,
-            BLOCK_U=block_u,
-        )
+        # Triton launches on torch's *current* CUDA device, not on the tensors' device.
+        with torch.cuda.device(w.device):
+            _gkm_to_lmer_kernel[grid](
+                w.contiguous(),
+                kept_shifts.contiguous(),
+                out,
+                N_LMERS=n_lmers,
+                N_MASKS=n_masks,
+                K=k,
+                KMER_STRIDE=n_kmers,
+                BLOCK_U=block_u,
+            )
     else:
-        u = torch.arange(n_lmers, dtype=torch.int64, device=w.device)
-        out = torch.zeros((n_lmers,), dtype=w.dtype, device=w.device)
-        shifts_cpu = kept_shifts.detach().cpu().numpy()
-        for m in range(n_masks):
-            code = torch.zeros_like(u)
-            for j in range(k):
-                code = (code << 2) | ((u >> int(shifts_cpu[m, j])) & 3)
-            out.add_(w[m, code])
+        proj = projector if projector is not None else _projector_for_shifts(kept_shifts, l)
+        out = proj.forward(w)
 
     if rc_symmetric:
-        rc_idx = rc_lmer_table(l, device=w.device).long()
-        out = 0.5 * (out + out[rc_idx])
+        out = 0.5 * (out + out[rc_lmer_table_long(l, device=w.device)])
     return out
 
 
@@ -218,8 +301,13 @@ def project_lmer_to_gkm(
     l: int = 11,
     k: int = 7,
     rc_symmetric: bool = True,
+    projector: SubsetSumProjector | None = None,
 ) -> torch.Tensor:
-    """Exact adjoint g = M (S_rc c) of shape (n_masks, 4^k) for c in R^{4^l}."""
+    """Exact adjoint g = M (S_rc c) of shape (n_masks, 4^k) for c in R^{4^l}.
+
+    Small problems on CUDA use the Triton kernel; large ones (and CPU / float64 / no Triton) use the
+    pure-torch shared-partial-sum projector, which is several times faster at l >= 10.
+    """
     n_lmers = 1 << (2 * l)
     if c.numel() != n_lmers:
         raise ValueError(f"Expected c.numel() == {n_lmers}, got {c.numel()}.")
@@ -229,35 +317,28 @@ def project_lmer_to_gkm(
 
     c_eff = c
     if rc_symmetric:
-        rc_idx = rc_lmer_table(l, device=c.device).long()
-        c_eff = 0.5 * (c + c[rc_idx])
+        c_eff = 0.5 * (c + c[rc_lmer_table_long(l, device=c.device)])
 
-    if _HAS_TRITON and c_eff.is_cuda and c_eff.dtype == torch.float32 and n_gaps <= 6:
+    if _triton_ok(c_eff) and n_gaps <= 6 and n_masks * n_lmers <= _ADJOINT_TRITON_MAX_WORK:
         out = torch.empty((n_masks, n_kmers), dtype=torch.float32, device=c_eff.device)
         block_a = 256
         grid = (triton.cdiv(n_kmers, block_a), n_masks)
-        _lmer_to_gkm_kernel[grid](
-            c_eff.contiguous(),
-            kept_shifts.contiguous(),
-            gap_shifts.contiguous(),
-            out,
-            N_KMERS=n_kmers,
-            K=k,
-            N_GAPS=n_gaps,
-            N_GAP_COMBOS=1 << (2 * n_gaps),
-            BLOCK_A=block_a,
-        )
+        with torch.cuda.device(c_eff.device):
+            _lmer_to_gkm_kernel[grid](
+                c_eff.contiguous(),
+                kept_shifts.contiguous(),
+                gap_shifts.contiguous(),
+                out,
+                N_KMERS=n_kmers,
+                K=k,
+                N_GAPS=n_gaps,
+                N_GAP_COMBOS=1 << (2 * n_gaps),
+                BLOCK_A=block_a,
+            )
         return out
 
-    u = torch.arange(n_lmers, dtype=torch.int64, device=c_eff.device)
-    out = torch.zeros((n_masks, n_kmers), dtype=c_eff.dtype, device=c_eff.device)
-    shifts_cpu = kept_shifts.detach().cpu().numpy()
-    for m in range(n_masks):
-        code = torch.zeros_like(u)
-        for j in range(k):
-            code = (code << 2) | ((u >> int(shifts_cpu[m, j])) & 3)
-        out[m].index_add_(0, code, c_eff)
-    return out
+    proj = projector if projector is not None else _projector_for_shifts(kept_shifts, l)
+    return proj.adjoint(c_eff.reshape(-1))
 
 
 class GkmProjectFunction(torch.autograd.Function):
@@ -269,7 +350,10 @@ class GkmProjectFunction(torch.autograd.Function):
         ctx.l = l
         ctx.k = k
         ctx.rc_symmetric = rc_symmetric
-        return project_gkm_to_lmer(w, kept_shifts, l=l, k=k, rc_symmetric=rc_symmetric)
+        ctx.projector = _projector_for_shifts(kept_shifts, l)
+        return project_gkm_to_lmer(
+            w, kept_shifts, l=l, k=k, rc_symmetric=rc_symmetric, projector=ctx.projector
+        )
 
     @staticmethod
     def backward(ctx, grad_v):
@@ -281,6 +365,7 @@ class GkmProjectFunction(torch.autograd.Function):
             l=ctx.l,
             k=ctx.k,
             rc_symmetric=ctx.rc_symmetric,
+            projector=ctx.projector,
         )
         return grad_w, None, None, None, None, None
 
@@ -312,16 +397,7 @@ def _pack_lmers_for_sequences(
             rf = rf[:, : l - 1]
         parts.append(rf)
     full = torch.cat(parts, dim=1) if len(parts) > 1 else s
-    # Extract in chunks to cap VRAM peak on 500k+ sequence datasets
-    bsz, seq_len = full.shape
-    n_win = seq_len - l + 1
-    out = torch.empty((bsz, n_win), dtype=torch.int32, device=s.device)
-    chunk = 65536
-    for s0 in range(0, bsz, chunk):
-        s1 = min(bsz, s0 + chunk)
-        ref = extract_ref_lmers(full[s0:s1], l=l)
-        out[s0:s1] = ref[:, l - 1 :]
-    return out
+    return pack_lmers_rolling(full, q=4, l=l)
 
 
 class PrimalGkmModel:
@@ -338,14 +414,15 @@ class PrimalGkmModel:
     ):
         self.l = l
         self.k = k
-        self.basis_mode = basis_mode
+        # Explicit basis name ('gkm' | 'left_anchored' | 'full_span'); legacy 'span_anchored' resolves here.
+        self.basis_mode = resolve_basis_mode(basis_mode, "left_anchored")
         self.rc_symmetric = rc_symmetric
         self.device = torch.device(
             "cuda" if (device is None and torch.cuda.is_available()) else (device or "cpu")
         )
         self.dtype = dtype
 
-        kept_np, gap_np = build_gapped_kmer_masks(l=l, k=k, basis_mode=basis_mode)
+        kept_np, gap_np = build_gapped_kmer_masks(l=l, k=k, basis_mode=self.basis_mode)
         self.kept_shifts = torch.as_tensor(kept_np, dtype=torch.int32, device=self.device)
         self.gap_shifts = torch.as_tensor(gap_np, dtype=torch.int32, device=self.device)
         self.n_masks = int(kept_np.shape[0])
@@ -581,7 +658,11 @@ class PrimalGkmModel:
 
     @torch.no_grad()
     def score_short_motifs(self, motifs: Sequence[str]) -> np.ndarray:
-        """Score exact l-mers or shorter/longer candidate motifs (mixed lengths allowed)."""
+        """Score exact l-mers or shorter/longer candidate motifs (mixed lengths allowed).
+
+        Motifs shorter than ``l`` are scored exactly: the table is averaged over every flanking
+        context and summed over the ``l - m + 1`` alignments of the motif inside an l-mer window.
+        """
         if self.v is None:
             raise RuntimeError("Model has not been fitted yet.")
         if len(motifs) == 0:
@@ -599,42 +680,12 @@ class PrimalGkmModel:
                     out[out_i] = val
                 continue
 
-            delta = self.l - m_len
-            n_align = delta + 1
-            n_flanks = 4**delta
-            n_ext = n_align * n_flanks
-            if n_ext <= 4096:
-                flank_strs = ["".join(t) for t in itertools.product("ACGT", repeat=delta)]
-                m_chunk = max(1, 65536 // n_ext)
-                for i0 in range(0, len(sub_m), m_chunk):
-                    ch_m = sub_m[i0 : i0 + m_chunk]
-                    ch_idx = idxs[i0 : i0 + m_chunk]
-                    padded = [
-                        f[:pad_l] + m + f[pad_l:]
-                        for m in ch_m
-                        for pad_l in range(n_align)
-                        for f in flank_strs
-                    ]
-                    preds = self.predict(padded).detach().cpu().numpy().astype(np.float64)
-                    preds = preds.reshape(len(ch_m), n_align, n_flanks)
-                    vals = self.bias + float(n_align) * (preds.mean(axis=(1, 2)) - self.bias)
-                    for out_i, val in zip(ch_idx, vals):
-                        out[out_i] = val
-            else:
-                rng = np.random.default_rng(12345)
-                chars = np.array(list("ACGT"))
-                n_bg = 64
-                acc = np.zeros(len(sub_m), dtype=np.float64)
-                for bg_i in range(n_bg):
-                    pad_l = bg_i % n_align
-                    pad_r = delta - pad_l
-                    lf = "".join(rng.choice(chars, size=pad_l)) if pad_l > 0 else ""
-                    rf = "".join(rng.choice(chars, size=pad_r)) if pad_r > 0 else ""
-                    padded = [lf + m + rf for m in sub_m]
-                    acc += self.predict(padded).detach().cpu().numpy().astype(np.float64)
-                vals = self.bias + float(n_align) * ((acc / float(n_bg)) - self.bias)
-                for out_i, val in zip(idxs, vals):
-                    out[out_i] = val
+            # Exact marginalisation over all flanking contexts and alignments (no sampling).
+            marg = short_motif_marginals(self.v, q=4, l=self.l, m=m_len)
+            codes = motif_codes(encode_seqs(sub_m, device=self.v.device), q=4)
+            vals = (self.bias + marg[codes]).cpu().numpy().astype(np.float64)
+            for out_i, val in zip(idxs, vals):
+                out[out_i] = val
         return out
 
     @torch.no_grad()
@@ -706,9 +757,9 @@ class PrimalGkmModel:
         )
 
     @classmethod
-    def load(cls, path: str | Path, device: torch.device | str | None = None) -> "PrimalGkmModel":
-        """Load a saved PrimalGkmModel checkpoint onto `device` (auto CUDA/CPU if None)."""
-        ck = torch.load(Path(path), map_location="cpu", weights_only=False)
+    def load(cls, path: str | Path | dict, device: torch.device | str | None = None) -> "PrimalGkmModel":
+        """Load a saved PrimalGkmModel checkpoint (a path, or a dict from `load_checkpoint`) onto `device`."""
+        ck = path if isinstance(path, dict) else load_checkpoint(path)
         model = cls(
             l=int(ck["l"]),
             k=int(ck["k"]),
@@ -737,7 +788,8 @@ def load_lsgkm_model(
 ) -> tuple[torch.Tensor, float, dict]:
     """Parse an lsgkm .model.txt file and collapse it into an exact (4^l,) float32 table v.
 
-    Supports linear gapped k-mer kernels ('gkm', 'est_gkm', 'wgkm').
+    Supports unweighted linear gapped k-mer kernels ('gkm', 'est_gkm'). Position-weighted ('wgkm')
+    and RBF kernels raise a ValueError: they do not collapse to a position-invariant 4^l table.
     Returns (v, bias=-rho, metadata_dict).
     """
     dev = torch.device(

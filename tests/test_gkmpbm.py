@@ -220,7 +220,7 @@ def test_ds_kmer_medians_and_focused_pbm_design(tmp_path):
     assert all(len(p) == 34 and p.endswith("ACGTAC") for p in probes_foc)
     assert cal["excess_kl_nats"] > 3.5
     aud = audit_pbm_probes([p[:28] for p in probes_foc], alphabet=DNA4_ALPHABET, comp=DNA4_COMP, var_start=0, var_end=28, max_homopolymer=4)
-    assert aud["homopolymer_ge4_rate"] == 0.0
+    assert aud["homopolymer_ge5_rate"] == 0.0  # max_homopolymer=4: the key names the threshold used
     hits_bg = sum(("TTCCGGT" in p[:28] or "ACCGGAA" in p[:28]) for p in probes_bg)
     hits_foc = sum(("TTCCGGT" in p[:28] or "ACCGGAA" in p[:28]) for p in probes_foc)
     assert hits_foc > hits_bg + 20, f"Expected strong motif enrichment, got focused={hits_foc} vs bg={hits_bg}"
