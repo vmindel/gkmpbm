@@ -174,17 +174,78 @@ $$P_\beta(s) \;\propto\; \underbrace{P_0(s)}_{\text{uniform/background}}\;\cdot\
   * `0 nats` = uniform over every probe that obeys the run and pattern rules.
   * `2–6 nats` (~3–9 bits) = **sweet spot for focused PBM arrays**: plants ~1 motif per probe while preserving rich diversity across all flanking bases and single/double mutants.
   * `12–16 nats` = tightly concentrates on near-consensus sites (higher active fraction, narrower flank spread).
-* Once bisection solves $\beta$ for your target $\Delta\mathrm{KL}$, backward-guided ancestral sampling draws 10,000 **exact independent** probes that obey the run and pattern rules in a few seconds (with optional exact GC control via $\mu_{\text{GC}}$ on 4-letter DNA).
+* Once bisection solves $\beta$ for your target $\Delta\mathrm{KL}$, backward-guided ancestral sampling draws 10,000 **exact independent** probes that obey the run and pattern rules in a few seconds (with optional exact composition control: G+C on DNA, chemical G+C and modified-base density on modified alphabets; see below).
 
 This works for **both** 4-letter `Ex-uPBM` (`4^10` graph) **and** 6-letter `Mod-uPBM` (`6^7` graph) inside `design_focused_pbm_probes`. Four limits are worth knowing:
-* **What "safe" covers.** $\mathbb{I}_{\text{safe}}$ excludes homopolymer runs longer than `max_homopolymer` and your `forbidden_patterns` (and their reverse complements), inside the variable region **and across its junctions with `clamp_5p` and `clamp_3p + primer_3p`** (a variable region ending in `AA` next to a primer starting `GTC` forms `AAGTC`; on the DNA path that pattern used to slip through in 6% of probes). Hairpin stems are not constrained in focused design, a run inside a fixed flank cannot be removed, and a run longer than `l` cannot be expressed on $l$-mers. The returned `full_probe_run_violation_rate` reports what is left; run `audit_pbm_probes` on the result.
+* **What "safe" covers.** $\mathbb{I}_{\text{safe}}$ excludes homopolymer runs longer than `max_homopolymer` and your `forbidden_patterns` (and their reverse complements), inside the variable region **and across its junctions with `clamp_5p` and `clamp_3p + primer_3p`** (a variable region ending in `AA` next to a primer starting `GTC` forms `AAGTC`; on the DNA path that pattern used to slip through in 6% of probes). Hairpin stems are not constrained by construction in focused design (pass `stem_len` to filter them via calibrated batch rejection sampling), a run inside a fixed flank cannot be removed, and a run longer than `l` cannot be expressed on $l$-mers. The returned `full_probe_run_violation_rate` reports what is left; run `audit_pbm_probes` on the result.
 * **Symbols or chemistry.** As in the constrained designer, runs are judged on symbols by default and on chemical bases with `hazard_identity="chemical"` ([docs/HAZARDS.md](docs/HAZARDS.md)).
 * **Unreachable targets.** $\Delta\mathrm{KL}$ is bounded: once the distribution has collapsed onto the best allowed sequences, raising $\beta$ adds nothing. Asking for more than that returns the saturated solution with a `RuntimeWarning` and `reached_target=False` instead of silently returning $\beta$ at its search limit.
-* **GC control and Markov backgrounds are DNA-only.** `target_gc="auto"` (the default) means 0.5 for `ACGT` and no GC target otherwise. A numeric `target_gc`, or a `p0`, with another alphabet raises an error instead of being ignored (a uniform 6-letter design is two-thirds G/C chemically; the audit reports `chem_gc_frac`).
+* **Markov backgrounds are DNA-only; composition targets are not.** `target_gc="auto"` (the default) means 0.5 for `ACGT` and no G+C target otherwise. A numeric `target_gc` and `target_mod_frac` work on any alphabet whose chemical bases are known (built in for `ACGT` and `ACMWGT`, `chem_map` for the rest; a custom alphabet without one raises an error). A `p0` with a non-DNA alphabet still raises an error instead of being ignored.
+
+### Composition control on any alphabet: one multiplier per target
+
+A uniform 6-letter design is about two-thirds G+C chemically (`C`, `M`, `W` and `G` are four of the six symbols) and one-third modified bases (`M`, `W`). To move either number without giving up exactness, the sampler's distribution gets one extra term per target:
+
+$$P_{\beta,\mu}(s) \;\propto\; \mathbb{I}_{\text{safe}}(s)\,\exp\!\Big(\beta\, S_{\text{sharp}}(s) + \sum_j \mu_j N_j(s)\Big), \qquad N_j(s) = \sum_{\text{positions}} F_j[s_{\text{pos}}]$$
+
+where $F_{\text{GC}}$ is 1 on the symbols that are chemically G or C and $F_{\text{mod}}$ is 1 on the modified symbols (`mod_symbols`, by default every symbol that differs from its chemical base). $N_j$ just counts symbols, so $\mu_j F_j$ is a per-symbol log-weight added to every edge of the same $q^{l-1}$ graph: the forward-backward pass is unchanged and also returns the expected number of each symbol, hence $\mathbb{E}[N_j]$.
+
+* **Solving for $\mu$.** At fixed $\beta$ the multipliers minimise the convex function $\varphi(\mu) = \log Z(\beta,\mu) - L\,\mu\cdot t$ ($L$ = variable-region length, $t$ = targets), whose gradient is exactly the composition error $\mathbb{E}[N]/L - t$. Newton steps with a line search on $\varphi$ bring the error below `1e-3` in a handful of passes; the curvature matrix is reused from one $\beta$ to the next.
+* **Solving for $\beta$.** The focus dial keeps its meaning. The reference distribution is no longer "uniform over safe probes" but "the composition-matched background" $P_{0,\mu_0}$, and the dial is the exact divergence from it,
+  $$\Delta\mathrm{KL} = \beta\,\mathbb{E}[S] + (\mu-\mu_0)\cdot\mathbb{E}[N] - \big(\log Z(\beta,\mu) - \log Z(0,\mu_0)\big),$$
+  so `target_excess_kl_nats` still counts nats spent on the motif. What the composition constraint itself costs relative to the uniform safe background is reported separately as `composition_kl_nats` (2.3 nats for 50% G+C and 15% modified bases on a 25-bp `ACMWGT` region).
+* **What is exact.** The *expected* composition of the variable region equals the target (`expected_gc`, `expected_mod_frac`); a finite sample scatters around it (`realized_gc_frac`, `realized_mod_frac`: 50.0% and 15.1% for 10,000 probes). Individual probes vary, as they should: this is a tilt of the distribution, not a per-probe filter.
+* **What can go wrong.** Targets that no mixture of symbols can meet (on `ACMWGT` the modified symbols are all G or C, so `target_mod_frac` cannot exceed `target_gc`) are rejected up front by a small linear feasibility check. Targets that the hazard rules make unreachable saturate the multipliers; the result is returned with a `RuntimeWarning` and `reached_composition_targets=False`.
+* **Scope.** The targets describe the variable region; fixed clamps and primers add their own bases (the audit reports both `chem_gc_frac` for the full probe and `chem_gc_frac_var`, and likewise `mod_frac` / `mod_frac_var`).
+* **Cost.** Each extra multiplier multiplies the number of forward-backward passes by a small factor: 1.5 s instead of 0.65 s on an A40 for the $6^7$-state graph with both targets (12 s instead of 6 s on 4 CPU threads).
 
 ---
 
-## 7. Practical Rules of Thumb & FAQ
+## 7. Is the Fit Any Good? Held-Out Validation & Choosing `lam`
+
+A model with $q^l$ table entries can reproduce the probes it was trained on without having learned the factor, so training metrics (`train_r`) are an upper bound, not a quality measure. Two entry points hold probes out for you:
+
+* **`fit(..., val_frac=0.2)`** (and `fit_ridge`) fits on a random 80% and adds `val_*` metrics measured on the remaining 20% to the usual result. The model you get back was fitted on the 80%.
+* **`fit_cv(model, seqs, y, lam="auto")`** fits once per candidate penalty on the training part, scores each on the held-out part, picks the best by `select_by`, and by default refits on all probes with the winner. `n_folds=5` replaces the single split by K-fold cross-validation (every probe held out once; `*_sd` gives the spread between folds).
+
+Four numbers are reported because they fail differently:
+
+* **Probe-level `r` and `rho`.** Pearson is dominated by the few strongly bound probes; Spearman by the many unbound ones, where it mostly measures noise. A good fit on a specific factor can have a high `r` and a modest `rho`.
+* **Top-1% precision.** Of the probes the model ranks in its top 1%, the share that are in the measured top 1%. This is the question a follow-up experiment asks ("are the predicted best binders real?"). It is coarse on small held-out sets: 3,000 held-out probes leave 30 in the top 1%.
+* **k-mer median correlation.** For every k-mer (counted on both strands, once per probe), the median measured signal of the probes containing it against the median predicted signal. Medians average out probe-level noise, so this is the motif-level view and is usually much higher than the probe-level `r`. `kmer_k` is picked so that each k-mer sits on about eight or more held-out probes.
+* **`overfit_gap = train_r - val_r`.** Near zero: the penalty is strong enough (possibly too strong). Large: raise `lam`, lower `l`, or get more probes.
+
+Two details matter for honesty. Probes with **identical sequences** (replicate spots) — and **reverse-complement twins** on double-stranded models (`rc_symmetric=True`) — are always kept on the same side of a split; otherwise a replicate or opposite-strand copy in the training set gives away its twin in the held-out set. And the reported numbers belong to the model fitted on the **training part**: after `refit=True` the returned model has seen every probe and there is nothing left to test it on. Use `refit=False`, or `return_predictions=True`, when you need the model or the predictions the numbers came from.
+
+---
+
+## 8. Reading a Model: ΔΔG, In-Silico Mutagenesis & Energy Logos
+
+In the occupancy model a site with table value $v$ is bound with probability $\sigma(v + \mu)$, so $v$ is a log-affinity in units of $kT$ (up to the constant absorbed by $\mu$). For a whole sequence the low-concentration affinity is the sum over its sites,
+
+$$K(s) = \sum_t e^{v[u_t]}, \qquad \Delta\Delta G(s \to s') = -\big(\log K(s') - \log K(s)\big) \quad [kT],$$
+
+with **positive ΔΔG meaning weaker binding**. This is what `ism`, `modification_scan` and `energy_matrix` report for `OccupancyGkmModel` and `BiophysicalPwmBaseline` (`output="ddg"`). It deliberately leaves out the positional profile $\alpha_t$, the protein concentration and saturation: those describe the assay, not the protein-DNA contact. `output="pred"` puts them back and reports the change of the predicted signal; the linear models (`QaryPrimalGkmModel`, `PrimalGkmModel`) always use it, since their table is a signal contribution rather than an energy.
+
+* **`ism(model, seq)`** substitutes every symbol at every position and returns a `length × q` table. On a modified alphabet the columns include `M` and `W`, so the same table says what methylating any single position does.
+* **`modification_scan(model, seq)`** walks the CpGs (or any `context`) and puts each in every modification state: on `ACMWGT`, `CG → MG` (methyl on the strand as written), `CW` (methyl on the other strand) and `MW` (both). Hemi-methylation on the two strands is not equivalent for an asymmetric site, and the two columns show it.
+* **Short sequences.** A motif shorter than `l` has no table entry of its own. Its Boltzmann weight is averaged over every possible flank, exactly, by the same marginalisation that `score_short_motifs` uses; so a scan of `CTTCCG` alone measures the site, and a scan of a 25-bp probe measures the (smaller) change of the probe's total affinity.
+* **`energy_matrix(model)`** is the mutagenesis table of the best l-mer scored on its own: a position-specific energy matrix read off the table around its optimum. It is the additive part of the model at that site. The table itself is not additive (gapped k-mers encode dependencies between positions), so the matrix is a summary for a figure, not a replacement for the model.
+* **`plot_energy_logo`** stacks, at every position, the symbols by $-\Delta\Delta G$ (centred per position by default): above the axis favours binding, below disfavours it, height in $kT$.
+
+The energies are estimates from a regularised fit: the penalty shrinks them toward zero, most strongly for rarely observed l-mers. Compare them within a model, and check the held-out fit first (section 7).
+
+---
+
+## 9. Around the Experiment: Chip Assembly, Order Files & Scanner Output
+
+**From probes to an order (`assemble_chip`, `export_order`).** A designed probe list is not yet an array. `assemble_chip` adds what the bench needs: technical replicates (each copy under its own ID so that layout randomisation separates them), negative controls (random sequences between the library's own flanks, without runs or positive sites; with a pilot model, the candidates it predicts lowest), positive controls (a consensus site at several offsets on both strands, which doubles as a readout of position and orientation effects), padding to the exact number of features of the array format, and a shuffled order. `export_order` writes it as an Agilent probe upload (ID and length rules checked, 200,000 rows per file), as an IDT sheet with modification codes for chemically synthesised modified oligos, duplexes or hairpins, or as a plain table. In `ACMWGT`, `M` is a 5-methyl-dC on the written strand and `W` is an ordinary G whose *partner* is methylated; a top-strand-only order therefore silently loses every `W` methyl group, which is why the exporter warns and offers `strands="both"` and `strands="hairpin"`. Array capacities are defaults taken from vendor documentation and should be compared with what the vendor's design tool reports.
+
+**From the scanner to a table (`read_scan`, `normalize_pbm_slide`).** The readers return GenePix `.gpr` and Agilent Feature Extraction tables with their own column names. Normalisation then runs five steps, each of which can be switched off: local background subtraction; removal of flagged spots; division of the protein signal by the relative amount of double-stranded DNA on the spot (observed Cy3-dUTP signal over the signal expected from the probe's trinucleotide content, fitted by regression on the array itself; spots outside `(0.5, 2)` are dropped); spatial detrending (each spot divided by the ratio of its 15 × 15 neighbourhood median to the array median); and the median over the replicate spots of each sequence. The steps follow the published universal-PBM analysis; the code is an independent implementation that has been tested on simulated files only, so compare its first output with your scanner software.
+
+---
+
+## 10. Practical Rules of Thumb & FAQ
 
 * **Always trim constant primers and clamps before fitting.** Leaving an identical 18–24 bp 3' primer attached to every probe adds zero sequence variation and wastes ~35% of sliding-window compute (and creates false boundary $l$-mers). Use `--trim-5p` / `--trim-3p` in the CLI or slice `df["seq"]` in Python.
 * **Which `(l, k)` should I pick?**

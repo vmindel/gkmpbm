@@ -1,5 +1,6 @@
 """General-alphabet thermodynamic gapped k-mer modeling and de Bruijn PBM array design."""
 
+from .chip import AGILENT_FORMATS, IDT_MOD_CODES, ORDER_VENDORS, assemble_chip, export_order, to_vendor_sequence
 from .design import (
     BackgroundMarkovModel,
     build_forbidden_lmer_bitset,
@@ -9,6 +10,7 @@ from .design import (
     sharpen_lmer_table,
 )
 from .encoding import decode_lmer_agct
+from .interpret import INTERPRET_OUTPUTS, energy_matrix, ism, modification_scan
 from .lmer_table import (
     BASIS_MODES,
     RESPONSE_TRANSFORMS,
@@ -42,23 +44,47 @@ from .pbm import (
     project_qary_gkm_to_lmer,
     project_qary_lmer_to_gkm,
     qary_debruijn_boltzmann_sample,
+    qary_debruijn_moments,
     rc_qary_lmer_table,
     resolve_chem_identity,
+    resolve_mod_symbols,
     reverse_complement_qary_str,
     slice_debruijn_to_probes,
     universal_probes_per_cycle,
 )
+from .plotting import (
+    plot_energy_logo,
+    plot_fit_diagnostics,
+    plot_ism_heatmap,
+    plot_modification_scan,
+    symbol_colors,
+)
+from .scan import normalize_pbm_slide, read_agilent_fe, read_gpr, read_scan
+from .validation import (
+    DEFAULT_LAM_GRIDS,
+    FIT_SELECT_METRICS,
+    evaluate_pbm_model,
+    fit_cv,
+    kmer_median_table,
+    pbm_fit_metrics,
+)
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 __all__ = [
+    "AGILENT_FORMATS",
     "BASIS_MODES",
     "DEFAULT_CHEM_MAPS",
+    "DEFAULT_LAM_GRIDS",
     "DNA4_ALPHABET",
     "DNA4_COMP",
+    "FIT_SELECT_METRICS",
     "HAZARD_IDENTITIES",
+    "IDT_MOD_CODES",
+    "INTERPRET_OUTPUTS",
     "MOD_5MC_ALPHABET",
     "MOD_5MC_COMP",
+    "ORDER_VENDORS",
     "RESPONSE_TRANSFORMS",
     "BackgroundMarkovModel",
     "BiophysicalPwmBaseline",
@@ -67,6 +93,7 @@ __all__ = [
     "PrimalGkmModel",
     "QaryPrimalGkmModel",
     "__version__",
+    "assemble_chip",
     "audit_pbm_probes",
     "build_forbidden_lmer_bitset",
     "build_qary_forbidden_mask",
@@ -79,20 +106,40 @@ __all__ = [
     "design_constrained_mod_upbm_probes",
     "design_focused_pbm_probes",
     "encode_qary_seqs",
+    "energy_matrix",
+    "evaluate_pbm_model",
+    "export_order",
     "extract_qary_lmers",
+    "fit_cv",
     "fit_markov_background",
     "flat_debruijn_boltzmann_sample",
     "generate_qary_eulerian_debruijn",
     "inverse_transform_response",
+    "ism",
+    "kmer_median_table",
     "load_checkpoint",
+    "modification_scan",
+    "normalize_pbm_slide",
+    "pbm_fit_metrics",
+    "plot_energy_logo",
+    "plot_fit_diagnostics",
+    "plot_ism_heatmap",
+    "plot_modification_scan",
     "project_qary_gkm_to_lmer",
     "project_qary_lmer_to_gkm",
     "qary_debruijn_boltzmann_sample",
+    "qary_debruijn_moments",
     "rc_qary_lmer_table",
+    "read_agilent_fe",
+    "read_gpr",
+    "read_scan",
     "resolve_chem_identity",
+    "resolve_mod_symbols",
     "reverse_complement_qary_str",
-    "slice_debruijn_to_probes",
     "sharpen_lmer_table",
+    "slice_debruijn_to_probes",
+    "symbol_colors",
+    "to_vendor_sequence",
     "transform_response",
     "universal_probes_per_cycle",
 ]

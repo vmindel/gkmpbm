@@ -792,8 +792,40 @@ class PrimalGkmModel:
         y_transform: str | None = "none",
         y_clip_quantiles: tuple[float, float] | None = None,
         asinh_cofactor: float | None = None,
+        val_frac: float | None = None,
+        val_seed: int = 0,
     ) -> dict[str, float | str]:
-        """Solve exact primal gkm Ridge regression via matrix-free Conjugate Gradient."""
+        """Solve exact primal gkm Ridge regression via matrix-free Conjugate Gradient.
+
+        With ``val_frac`` (e.g. ``0.2``) that share of probes is held out at random
+        (``val_seed``; identical/RC-twin sequences stay together), the model is fitted on the rest,
+        and the returned dict gains held-out metrics (``val_r``, ``val_rho``, ``val_top_precision``,
+        ``val_kmer_median_r``, ``val_kmer_median_rho``, ``val_mse``, ``n_train``, ``n_val``). The
+        model then holds the training-part fit; use :func:`gkmpbm.fit_cv` to choose ``lam`` and
+        refit on every probe.
+        """
+        if val_frac is not None:
+            from .validation import _fit_with_holdout
+
+            return _fit_with_holdout(
+                self,
+                self.fit_ridge,
+                seqs,
+                y,
+                val_frac,
+                val_seed,
+                dict(
+                    lam=lam,
+                    max_iter=max_iter,
+                    tol=tol,
+                    left_flank=left_flank,
+                    right_flank=right_flank,
+                    sample_weight=sample_weight,
+                    y_transform=y_transform,
+                    y_clip_quantiles=y_clip_quantiles,
+                    asinh_cofactor=asinh_cofactor,
+                ),
+            )
         seqs_t = self._to_agct_tensor(seqs)
         lf = self._to_flank(left_flank)
         rf = self._to_flank(right_flank)
@@ -879,7 +911,7 @@ class PrimalGkmModel:
             self.w = w
             self.v = torch.zeros((n_lmers,), dtype=torch.float32, device=self.device)
             self.bias = float(y_mean.item())
-            return {"iters": 0, "rel_resid": 0.0}
+            return {"iters": 0, "rel_resid": 0.0, "y_transform": m_name}
 
         r = b.clone()
         p = r.clone()
@@ -931,6 +963,7 @@ class PrimalGkmModel:
         right_flank: str | np.ndarray | torch.Tensor | None = None,
     ) -> dict[str, float]:
         """Fit binary logistic primal gkm classifier via L-BFGS."""
+        self.y_transform_meta = None
         seqs_t = self._to_agct_tensor(seqs)
         lf = self._to_flank(left_flank)
         rf = self._to_flank(right_flank)

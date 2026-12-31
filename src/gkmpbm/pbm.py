@@ -434,13 +434,34 @@ class QaryPrimalGkmModel:
         y_transform: str | None = "none",
         y_clip_quantiles: tuple[float, float] | None = None,
         asinh_cofactor: float | None = None,
+        val_frac: float | None = None,
+        val_seed: int = 0,
     ) -> dict[str, float | str]:
+        """Solve the gapped k-mer ridge regression by matrix-free Conjugate Gradient.
+
+        With ``val_frac`` (e.g. ``0.2``) that share of the probes is held out at random
+        (``val_seed``; identical sequences stay together), the model is fitted on the rest, and the
+        returned dict gains held-out metrics: ``val_r``, ``val_rho``, ``val_top_precision``,
+        ``val_kmer_median_r``, ``val_kmer_median_rho``, ``val_mse``, ``n_train`` and ``n_val``. The
+        model then holds the training-part fit; use :func:`gkmpbm.fit_cv` to choose ``lam`` and
+        refit on every probe.
+        """
+        if val_frac is not None:
+            from .validation import _fit_with_holdout
+
+            return _fit_with_holdout(
+                self, self.fit_ridge, seqs, y, val_frac, val_seed,
+                dict(lam=lam, max_iter=max_iter, tol=tol, alpha_pos=alpha_pos, y_transform=y_transform,
+                     y_clip_quantiles=y_clip_quantiles, asinh_cofactor=asinh_cofactor),
+            )
         t0 = time.perf_counter()
         lmers = extract_qary_lmers(seqs, q=self.q, l=self.l, alphabet=self.alphabet, device=self.device)
         n_seq, n_win = lmers.shape
         y_use, m_name, tr_meta = _prepare_response_fit(
             y, y_transform=y_transform, y_clip_quantiles=y_clip_quantiles, asinh_cofactor=asinh_cofactor
         )
+        if isinstance(y_use, np.ndarray) and not y_use.flags.writeable:
+            y_use = y_use.copy()
         y_t = torch.as_tensor(y_use, dtype=torch.float32, device=self.device).reshape(-1)
         if y_t.shape[0] != n_seq:
             raise ValueError(f"y length {y_t.shape[0]} != n_seq {n_seq}.")
@@ -579,6 +600,48 @@ class QaryPrimalGkmModel:
             for out_i, val in zip(idxs, vals):
                 out[out_i] = val
         return out
+
+    def save(self, path: str | Path) -> None:
+        """Save fitted BiophysicalPwmBaseline checkpoint portably (CPU tensors, weights_only-safe)."""
+        if self.pwm is None or self.mu_fwd is None or self.mu_rev is None:
+            raise RuntimeError("Cannot save an unfitted BiophysicalPwmBaseline.")
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model_class": "BiophysicalPwmBaseline",
+                "q": self.q,
+                "motif_len": self.motif_len,
+                "alphabet": self.alphabet,
+                "comp": self.comp,
+                "pwm": self.pwm.detach().cpu(),
+                "mu_fwd": self.mu_fwd.detach().cpu(),
+                "mu_rev": self.mu_rev.detach().cpu(),
+                "c0": float(self.c0),
+                "c1": float(self.c1),
+                "y_transform_meta": self.y_transform_meta,
+            },
+            out_path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path | dict, device: torch.device | str | None = None) -> "BiophysicalPwmBaseline":
+        """Load a saved BiophysicalPwmBaseline checkpoint onto ``device``."""
+        ck = path if isinstance(path, dict) else load_checkpoint(path)
+        model = cls(
+            q=int(ck["q"]),
+            motif_len=int(ck["motif_len"]),
+            alphabet=str(ck.get("alphabet", DNA4_ALPHABET)),
+            comp=tuple(int(c) for c in ck.get("comp", DNA4_COMP)),
+            device=device,
+        )
+        model.pwm = ck["pwm"].to(device=model.device, dtype=torch.float32)
+        model.mu_fwd = ck["mu_fwd"].to(device=model.device, dtype=torch.float32)
+        model.mu_rev = ck["mu_rev"].to(device=model.device, dtype=torch.float32)
+        model.c0 = float(ck["c0"])
+        model.c1 = float(ck["c1"])
+        model.y_transform_meta = ck.get("y_transform_meta")
+        return model
 
     @torch.no_grad()
     def top_lmers(self, top_n: int = 50, canonical_ds: bool = True) -> pd.DataFrame:
@@ -887,6 +950,8 @@ class OccupancyGkmModel:
         y_transform: str | None = "none",
         y_clip_quantiles: tuple[float, float] | None = None,
         asinh_cofactor: float | None = None,
+        val_frac: float | None = None,
+        val_seed: int = 0,
     ) -> dict[str, float | str]:
         """Fit the occupancy model by AdamW with cosine learning-rate decay.
 
@@ -906,11 +971,29 @@ class OccupancyGkmModel:
                 transforming and fitting.
             asinh_cofactor: Optional positive cofactor for ``y_transform='asinh'`` (defaults to
                 robust MAD-scaled dispersion).
+            val_frac: Hold out this share of the probes (e.g. ``0.2``) at random, fit on the rest
+                and report held-out metrics. Identical sequences (replicate spots) stay on one
+                side. The response transform and standardisation are estimated on the training
+                part only. The model then holds the training-part fit; use :func:`gkmpbm.fit_cv`
+                to choose ``lam`` and refit on every probe.
+            val_seed: Seed of the random held-out split.
 
         Returns a dict with ``train_mse`` and ``train_r`` over all training probes, ``final_mse``
         (last minibatch), all in the (transformed) units fitted, plus ``n_steps``, ``fit_sec``,
-        ``y_center``, ``y_scale``, and ``y_transform``.
+        ``y_center``, ``y_scale``, and ``y_transform``. With ``val_frac`` it also holds ``val_r``
+        (Pearson), ``val_rho`` (Spearman), ``val_top_precision`` (share of the top-1% predicted
+        probes that are among the top-1% observed), ``val_kmer_median_r`` / ``val_kmer_median_rho``
+        (observed against predicted k-mer medians, ``kmer_k``), ``val_mse``, ``n_train``, ``n_val``.
         """
+        if val_frac is not None:
+            from .validation import _fit_with_holdout
+
+            return _fit_with_holdout(
+                self, self.fit, seqs, y, val_frac, val_seed,
+                dict(lam=lam, smooth_pos_lam=smooth_pos_lam, lr=lr, n_steps=n_steps, batch_size=batch_size,
+                     seed=seed, warm_start_ridge=warm_start_ridge, standardize_y=standardize_y,
+                     y_transform=y_transform, y_clip_quantiles=y_clip_quantiles, asinh_cofactor=asinh_cofactor),
+            )
         t0 = time.perf_counter()
         lmers_all = self._pack_lmers(seqs)
         n_seq, n_win = lmers_all.shape
@@ -1130,6 +1213,48 @@ class OccupancyGkmModel:
                 out[out_i] = val
         return out
 
+    def save(self, path: str | Path) -> None:
+        """Save fitted BiophysicalPwmBaseline checkpoint portably (CPU tensors, weights_only-safe)."""
+        if self.pwm is None or self.mu_fwd is None or self.mu_rev is None:
+            raise RuntimeError("Cannot save an unfitted BiophysicalPwmBaseline.")
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model_class": "BiophysicalPwmBaseline",
+                "q": self.q,
+                "motif_len": self.motif_len,
+                "alphabet": self.alphabet,
+                "comp": self.comp,
+                "pwm": self.pwm.detach().cpu(),
+                "mu_fwd": self.mu_fwd.detach().cpu(),
+                "mu_rev": self.mu_rev.detach().cpu(),
+                "c0": float(self.c0),
+                "c1": float(self.c1),
+                "y_transform_meta": self.y_transform_meta,
+            },
+            out_path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path | dict, device: torch.device | str | None = None) -> "BiophysicalPwmBaseline":
+        """Load a saved BiophysicalPwmBaseline checkpoint onto ``device``."""
+        ck = path if isinstance(path, dict) else load_checkpoint(path)
+        model = cls(
+            q=int(ck["q"]),
+            motif_len=int(ck["motif_len"]),
+            alphabet=str(ck.get("alphabet", DNA4_ALPHABET)),
+            comp=tuple(int(c) for c in ck.get("comp", DNA4_COMP)),
+            device=device,
+        )
+        model.pwm = ck["pwm"].to(device=model.device, dtype=torch.float32)
+        model.mu_fwd = ck["mu_fwd"].to(device=model.device, dtype=torch.float32)
+        model.mu_rev = ck["mu_rev"].to(device=model.device, dtype=torch.float32)
+        model.c0 = float(ck["c0"])
+        model.c1 = float(ck["c1"])
+        model.y_transform_meta = ck.get("y_transform_meta")
+        return model
+
     @torch.no_grad()
     def top_lmers(self, top_n: int = 50, canonical_ds: bool = True) -> pd.DataFrame:
         """Return top-scoring l-mers with site occupancy and single-site predicted signal."""
@@ -1282,10 +1407,34 @@ class BiophysicalPwmBaseline:
         y_transform: str | None = "none",
         y_clip_quantiles: tuple[float, float] | None = None,
         asinh_cofactor: float | None = None,
+        val_frac: float | None = None,
+        val_seed: int = 0,
     ) -> dict[str, float | str]:
         """Fit by AdamW with restarts; the best restart is the one with the lowest error on a fixed
-        random calibration subsample. ``standardize_y`` and ``y_transform`` work as in
-        :meth:`OccupancyGkmModel.fit`."""
+        random calibration subsample. ``standardize_y``, ``y_transform``, ``val_frac`` and
+        ``val_seed`` work as in :meth:`OccupancyGkmModel.fit`."""
+        if val_frac is not None:
+            from .validation import _fit_with_holdout
+
+            return _fit_with_holdout(
+                self,
+                self.fit,
+                seqs,
+                y,
+                val_frac,
+                val_seed,
+                dict(
+                    lr=lr,
+                    n_steps=n_steps,
+                    batch_size=batch_size,
+                    n_restarts=n_restarts,
+                    seed=seed,
+                    standardize_y=standardize_y,
+                    y_transform=y_transform,
+                    y_clip_quantiles=y_clip_quantiles,
+                    asinh_cofactor=asinh_cofactor,
+                ),
+            )
         t0 = time.perf_counter()
         if n_restarts < 1:
             raise ValueError(f"Expected n_restarts >= 1, got {n_restarts}.")
@@ -1580,6 +1729,48 @@ class BiophysicalPwmBaseline:
                 out[out_i] = val
         return out
 
+    def save(self, path: str | Path) -> None:
+        """Save fitted BiophysicalPwmBaseline checkpoint portably (CPU tensors, weights_only-safe)."""
+        if self.pwm is None or self.mu_fwd is None or self.mu_rev is None:
+            raise RuntimeError("Cannot save an unfitted BiophysicalPwmBaseline.")
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model_class": "BiophysicalPwmBaseline",
+                "q": self.q,
+                "motif_len": self.motif_len,
+                "alphabet": self.alphabet,
+                "comp": self.comp,
+                "pwm": self.pwm.detach().cpu(),
+                "mu_fwd": self.mu_fwd.detach().cpu(),
+                "mu_rev": self.mu_rev.detach().cpu(),
+                "c0": float(self.c0),
+                "c1": float(self.c1),
+                "y_transform_meta": self.y_transform_meta,
+            },
+            out_path,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path | dict, device: torch.device | str | None = None) -> "BiophysicalPwmBaseline":
+        """Load a saved BiophysicalPwmBaseline checkpoint onto ``device``."""
+        ck = path if isinstance(path, dict) else load_checkpoint(path)
+        model = cls(
+            q=int(ck["q"]),
+            motif_len=int(ck["motif_len"]),
+            alphabet=str(ck.get("alphabet", DNA4_ALPHABET)),
+            comp=tuple(int(c) for c in ck.get("comp", DNA4_COMP)),
+            device=device,
+        )
+        model.pwm = ck["pwm"].to(device=model.device, dtype=torch.float32)
+        model.mu_fwd = ck["mu_fwd"].to(device=model.device, dtype=torch.float32)
+        model.mu_rev = ck["mu_rev"].to(device=model.device, dtype=torch.float32)
+        model.c0 = float(ck["c0"])
+        model.c1 = float(ck["c1"])
+        model.y_transform_meta = ck.get("y_transform_meta")
+        return model
+
 
 # ---------------------------------------------------------------------------
 # 5. Native Arbitrary-q Eulerian & Constrained Hairpin-Safe Mod-uPBM Design
@@ -1835,6 +2026,124 @@ def resolve_chem_identity(
         if chem_map is None:
             return None
     return ChemIdentity(alphabet, comp, chem_map)
+
+
+def resolve_mod_symbols(
+    alphabet: str,
+    comp: Sequence[int],
+    chem_map: str | dict[str, str] | None = None,
+    mod_symbols: str | Sequence[str] | None = None,
+) -> str:
+    """Return the symbols of ``alphabet`` that count as modified bases, in alphabet order.
+
+    With ``mod_symbols=None`` these are the symbols whose letter differs from their chemical base in
+    ``chem_map`` (the built-in map when ``chem_map`` is None): ``"MW"`` for ``"ACMWGT"`` (``M`` is
+    5mC on the read strand, ``W`` is a guanine paired with 5mC on the other strand), ``"YZ"`` for
+    ``"ACGTYZ"`` with ``chem_map="ACGTAT"``, and ``""`` for plain ``"ACGT"``. Counting both members
+    of a modified pair measures the share of duplex positions that carry a modification on either
+    strand; pass ``mod_symbols="M"`` to count only modified bases on the synthesised strand.
+    """
+    alpha_u = alphabet.upper()
+    if mod_symbols is not None:
+        want = {str(s).upper() for s in mod_symbols}
+        bad = sorted(s for s in want if len(s) != 1 or s not in alpha_u)
+        if bad:
+            raise ValueError(f"mod_symbols {bad} are not single symbols of alphabet {alpha_u!r}.")
+        return "".join(ch for ch in alpha_u if ch in want)
+    chem = resolve_chem_identity(alpha_u, comp, chem_map)
+    if chem is None:
+        raise ValueError(
+            f"The modified symbols of the custom alphabet {alpha_u!r} are unknown: pass mod_symbols=... "
+            "(e.g. 'MW') or chem_map=... (one chemical base per symbol)."
+        )
+    return "".join(ch for ch, base in zip(alpha_u, chem.chem_map) if ch != base)
+
+
+def _composition_features(
+    alphabet: str,
+    comp: Sequence[int],
+    chem_map: str | dict[str, str] | None,
+    target_gc: float | None,
+    target_mod_frac: float | None,
+    mod_symbols: str | Sequence[str] | None,
+) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Per-symbol 0/1 indicator rows and targets for the requested composition controls.
+
+    Returns ``(names, features (J, q), targets (J,))`` with names drawn from ``'gc'`` (chemical G+C)
+    and ``'mod'`` (modified symbols), in that order.
+    """
+    alpha_u = alphabet.upper()
+    names: list[str] = []
+    rows: list[np.ndarray] = []
+    targets: list[float] = []
+    if target_gc is not None:
+        t_gc = float(target_gc)
+        if not (0.0 < t_gc < 1.0):
+            raise ValueError(f"Expected target_gc in (0, 1), got {target_gc}.")
+        chem = resolve_chem_identity(alpha_u, comp, chem_map)
+        if chem is None or "G" not in chem.symbols or "C" not in chem.symbols:
+            raise ValueError(
+                f"target_gc on alphabet {alpha_u!r} needs chem_map=... naming the chemical base of every "
+                "symbol (with both G and C present), e.g. 'ACCGGT' for 'ACMWGT'."
+            )
+        names.append("gc")
+        rows.append(np.array([1.0 if base in "GC" else 0.0 for base in chem.chem_map]))
+        targets.append(t_gc)
+    if target_mod_frac is not None:
+        t_mod = float(target_mod_frac)
+        if not (0.0 < t_mod < 1.0):
+            raise ValueError(
+                f"Expected target_mod_frac in (0, 1), got {target_mod_frac}. For a design without any "
+                "modified base, design on the unmodified alphabet instead."
+            )
+        mods = resolve_mod_symbols(alpha_u, comp, chem_map, mod_symbols)
+        if not mods:
+            raise ValueError(f"target_mod_frac needs a modified-base alphabet; {alpha_u!r} has no modified symbols.")
+        names.append("mod")
+        rows.append(np.array([1.0 if ch in mods else 0.0 for ch in alpha_u]))
+        targets.append(t_mod)
+    q = len(alpha_u)
+    feats = np.stack(rows) if rows else np.zeros((0, q))
+    return names, feats, np.asarray(targets, dtype=np.float64)
+
+
+def _check_sym_targets(feats: np.ndarray, targets: np.ndarray, names: Sequence[str]) -> None:
+    """Raise unless some strictly positive symbol mix meets all composition targets at once."""
+    if not (np.all(np.isfinite(feats)) and np.all(np.isfinite(targets))):
+        raise ValueError("Composition features and targets must be finite numbers.")
+    n_f, q = feats.shape
+    aug = np.vstack([np.ones((1, q)), feats])
+    if int(np.linalg.matrix_rank(aug)) < n_f + 1:
+        raise ValueError(
+            f"The composition controls {list(names)} are redundant on this alphabet (one is fixed by the "
+            "others, or is the same for every symbol); drop one of them."
+        )
+    from scipy.optimize import linprog
+
+    # Open-simplex margin LP: maximize t s.t. aug @ p == [1, targets], p_i >= t, t >= 0
+    c_lp = np.zeros(q + 1, dtype=np.float64)
+    c_lp[-1] = -1.0
+    a_eq = np.hstack([aug, np.zeros((n_f + 1, 1), dtype=np.float64)])
+    b_eq = np.concatenate([[1.0], targets])
+    a_ub = np.hstack([-np.eye(q, dtype=np.float64), np.ones((q, 1), dtype=np.float64)])
+    b_ub = np.zeros(q, dtype=np.float64)
+    res = linprog(
+        c=c_lp,
+        A_ub=a_ub,
+        b_ub=b_ub,
+        A_eq=a_eq,
+        b_eq=b_eq,
+        bounds=[(0.0, 1.0)] * (q + 1),
+        method="highs",
+    )
+    if not bool(res.success) or float(res.x[-1]) <= 1e-12:
+        asked = ", ".join(f"{n}={t:g}" for n, t in zip(names, targets))
+        spans = ", ".join(f"{n} in ({feats[j].min():g}, {feats[j].max():g})" for j, n in enumerate(names))
+        raise ValueError(
+            f"The composition targets ({asked}) cannot be met together by any mix of the alphabet's symbols "
+            f"(each must lie strictly inside its range: {spans}; and jointly, e.g. modified symbols that are "
+            "all G/C cannot exceed the G+C target)."
+        )
 
 
 def _resolve_hazard_identity(
@@ -2329,6 +2638,7 @@ def audit_pbm_probes(
     kmer_sizes: Sequence[int] = (6, 7),
     chem_map: str | dict[str, str] | None = None,
     forbidden_patterns: Sequence[str] = (),
+    mod_symbols: str | Sequence[str] | None = None,
 ) -> dict[str, float | int | str | None]:
     """Audit double-stranded k-mer coverage, uniqueness, and synthesis/hairpin hazards of a probe set.
 
@@ -2350,6 +2660,10 @@ def audit_pbm_probes(
       a guanine). ``GWGW`` is then a G-run of four, and C/M pair with G/W. Per-base run rates
       (``chem_G_run_ge4_rate`` ...), ``chem_gc_frac`` (full probe) and ``chem_gc_frac_var``
       (variable region only) are included.
+
+    On a modified-base alphabet ``mod_frac`` (full probe) and ``mod_frac_var`` (variable region)
+    give the share of positions holding a modified symbol, as listed in ``mod_symbols`` (default:
+    every symbol whose letter differs from its chemical base, e.g. ``"MW"`` for ``ACMWGT``).
 
     ``k{K}_valid_*`` counts the non-palindromic k-mers that contain no symbol-level run longer
     than ``max_homopolymer``; ``k{K}_chem_valid_*`` does the same at the chemical level, i.e. the
@@ -2524,6 +2838,16 @@ def audit_pbm_probes(
             out["chem_gc_frac"] = float(is_gc.mean())  # full probe, clamps and primer included
             if v_len > 0:
                 out["chem_gc_frac_var"] = float(is_gc[:, var_start:var_end].mean())  # variable region only
+
+    # Share of positions holding a modified symbol (a modification on either strand of the duplex)
+    if mod_symbols is not None or chem is not None:
+        mods = resolve_mod_symbols(alpha_u, comp_t, chem_map, mod_symbols)
+        if mods and arr_full.size > 0:
+            is_mod = np.isin(arr_full, [alpha_u.index(c) for c in mods])
+            out["mod_symbols"] = mods
+            out["mod_frac"] = float(is_mod.mean())  # full probe
+            if v_len > 0:
+                out["mod_frac_var"] = float(is_mod[:, var_start:var_end].mean())  # variable region only
     return out
 
 
@@ -2751,8 +3075,15 @@ def qary_debruijn_moments(
     forb_term: np.ndarray | torch.Tensor | None = None,
     beta: float = 0.0,
     device: torch.device | str | None = None,
+    sym_bias: torch.Tensor | np.ndarray | Sequence[float] | None = None,
 ) -> dict[str, float | torch.Tensor]:
-    """Exact flat q^(l-1) de Bruijn forward-backward log Z, E[S], and backward table in float64."""
+    """Exact flat q^(l-1) de Bruijn forward-backward log Z, E[S], and backward table in float64.
+
+    ``sym_bias`` is an optional ``(q,)`` log-weight added once for every symbol of the variable
+    region (a composition tilt: ``exp(sum_pos sym_bias[s_pos])``). The result always includes
+    ``sym_counts``, the expected number of occurrences of every symbol in the variable region
+    (a ``(q,)`` float64 tensor summing to ``var_len``).
+    """
     if l < 2 or var_len < l:
         raise ValueError(f"Require l >= 2 and var_len >= l, got l={l}, var_len={var_len}.")
     dev = torch.device(
@@ -2765,6 +3096,12 @@ def qary_debruijn_moments(
     v_t = torch.as_tensor(v, dtype=torch.float64, device=dev).reshape(n_states, q)
     log_q = math.log(float(q))
     edge_w = float(beta) * v_t - log_q
+    h_t: torch.Tensor | None = None
+    if sym_bias is not None:
+        h_t = torch.as_tensor(sym_bias, dtype=torch.float64, device=dev).reshape(-1)
+        if int(h_t.numel()) != q:
+            raise ValueError(f"sym_bias must have q={q} entries, got {int(h_t.numel())}.")
+        edge_w = edge_w + h_t.unsqueeze(0)
     if forb_lmer is not None:
         fl_t = torch.as_tensor(forb_lmer, dtype=torch.bool, device=dev).reshape(n_states, q)
         edge_w = torch.where(fl_t, torch.full_like(edge_w, float("-inf")), edge_w)
@@ -2781,6 +3118,12 @@ def qary_debruijn_moments(
         )
     else:
         log_p0_init = torch.full((n_states,), -(l - 1) * log_q, dtype=torch.float64, device=dev)
+    if h_t is not None:
+        # the first l-1 symbols are emitted by the initial state: add their bias there
+        init_bias = torch.zeros(1, dtype=torch.float64, device=dev)
+        for _ in range(l - 1):
+            init_bias = (init_bias.unsqueeze(1) + h_t.unsqueeze(0)).reshape(-1)
+        log_p0_init = log_p0_init + init_bias
 
     if forb_term is not None:
         ft_t = torch.as_tensor(forb_term, dtype=torch.bool, device=dev).reshape(n_states)
@@ -2807,13 +3150,24 @@ def qary_debruijn_moments(
     bwd_hist: list[torch.Tensor] = [term_pot] * (n_steps + 1)
     v_3d = v_t.view(q, s_suf, q)
     mean_score = 0.0
+    sym_counts = torch.zeros((q,), dtype=torch.float64, device=dev)
     for t in range(n_steps - 1, -1, -1):
         bwd_nxt = bwd_hist[t + 1]
         log_marg = alpha_hist[t].view(q, s_suf, 1) + edge_3d + bwd_nxt.view(1, s_suf, q) - log_z_t
         prob = torch.where(torch.isfinite(log_marg), torch.exp(log_marg), torch.zeros_like(log_marg))
         mean_score += float((prob * v_3d).sum().item())
+        sym_counts += prob.sum(dim=(0, 1))
         bwd_cur = _safe_logsumexp(edge_3d + bwd_nxt.view(1, s_suf, q), dim=2).reshape(n_states)
         bwd_hist[t] = bwd_cur
+
+    # Symbols emitted by the initial (l-1)-mer state
+    log_init_post = log_p0_init + bwd_hist[0] - log_z_t
+    p_init = torch.where(
+        torch.isfinite(log_init_post), torch.exp(log_init_post), torch.zeros_like(log_init_post)
+    ).reshape((q,) * (l - 1))
+    for ax in range(l - 1):
+        other = tuple(a for a in range(l - 1) if a != ax)
+        sym_counts += p_init.sum(dim=other) if other else p_init
 
     return {
         "log_z": log_z,
@@ -2821,6 +3175,7 @@ def qary_debruijn_moments(
         "bwd": bwd_hist,
         "edge_w": edge_w,
         "log_p0_init": log_p0_init,
+        "sym_counts": sym_counts,
     }
 
 
@@ -2837,13 +3192,60 @@ def calibrate_qary_boltzmann_tilt(
     tol: float = 3e-3,
     max_iter: int = 30,
     device: torch.device | str | None = None,
-) -> dict[str, float]:
-    """Solve for inverse temperature beta achieving exact excess KL (nats) on flat q^(l-1) graph."""
+    *,
+    sym_features: np.ndarray | torch.Tensor | Sequence[Sequence[float]] | None = None,
+    sym_targets: Sequence[float] | np.ndarray | None = None,
+    sym_names: Sequence[str] | None = None,
+    sym_tol: float = 1e-3,
+) -> dict[str, float | bool | list[float]]:
+    """Solve for inverse temperature beta achieving exact excess KL (nats) on flat q^(l-1) graph.
+
+    Composition control (optional). ``sym_features`` is a ``(J, q)`` array of per-symbol feature
+    values (e.g. one 0/1 row marking chemical G/C symbols and one marking modified symbols) and
+    ``sym_targets`` the ``J`` wanted mean feature values per variable-region position (e.g. 0.50
+    and 0.15). One Lagrange multiplier per feature is then solved together with ``beta``:
+
+        P(s)  propto  I_safe(s) * exp(beta * S(s) + sum_j mu_j * N_j(s)),   N_j(s) = sum_pos F[j, s_pos]
+
+    so that ``E[N_j] / var_len`` equals its target to within ``sym_tol`` at every ``beta``. The
+    excess KL is then measured from the composition-matched background (``beta = 0`` with its own
+    multipliers), so ``target_excess_kl_nats`` keeps its meaning: nats spent on the score alone.
+    The result gains ``sym_mu`` (the multipliers), ``sym_bias`` (the ``(q,)`` per-symbol log-weight
+    ``mu @ F`` to pass to :func:`qary_debruijn_boltzmann_sample`), ``sym_expected`` (achieved mean
+    feature values), ``reached_sym_targets`` and ``composition_kl_nats`` (what the composition
+    constraint alone costs relative to the uniform background over allowed sequences).
+    """
+    target_kl = float(target_excess_kl_nats)
+    if not math.isfinite(target_kl) or target_kl < 0.0:
+        raise ValueError(f"Expected finite target_excess_kl_nats >= 0, got {target_excess_kl_nats}.")
+    if not math.isfinite(float(tol)) or float(tol) <= 0.0:
+        raise ValueError(f"Expected finite tol > 0, got {tol}.")
+    if not math.isfinite(float(sym_tol)) or float(sym_tol) <= 0.0:
+        raise ValueError(f"Expected finite sym_tol > 0, got {sym_tol}.")
+    if sym_features is not None or sym_targets is not None:
+        if sym_features is None or sym_targets is None:
+            raise ValueError("Pass sym_features and sym_targets together.")
+        return _calibrate_qary_tilt_with_composition(
+            v,
+            var_len,
+            q,
+            l,
+            target_excess_kl_nats=target_kl,
+            forb_lmer=forb_lmer,
+            forb_init=forb_init,
+            forb_term=forb_term,
+            tol=tol,
+            max_iter=max_iter,
+            device=device,
+            sym_features=sym_features,
+            sym_targets=sym_targets,
+            sym_names=sym_names,
+            sym_tol=sym_tol,
+        )
     m0 = qary_debruijn_moments(
         v, var_len, q, l, forb_lmer=forb_lmer, forb_init=forb_init, forb_term=forb_term, beta=0.0, device=device
     )
     log_z0 = float(m0["log_z"])
-    target_kl = max(0.0, float(target_excess_kl_nats))
     if target_kl <= 1e-12:
         return {
             "beta": 0.0,
@@ -2863,28 +3265,58 @@ def calibrate_qary_boltzmann_tilt(
         kl = max(0.0, b * ms - (lz - log_z0))
         return kl, ms, lz
 
-    lo = 0.0
-    hi = 1.0
+    v_sd = float(torch.as_tensor(v, dtype=torch.float64).std().item())
+    scale = 1.0 / max(v_sd, 1e-12)
+    b_max = 1e5 * scale
+    kl_tol = float(tol) * max(1.0, target_kl)
+
+    lo, kl_lo, ms_lo, lz_lo = 0.0, 0.0, float(m0["mean_score"]), log_z0
+    hi = scale
     kl_hi, ms_hi, lz_hi = _eval(hi)
-    while kl_hi < target_kl and hi < 1e5:
-        lo = hi
-        hi *= 2.0
+    # Halve downward if scale-based initial guess already overshot target_kl (e.g. very large v)
+    for _ in range(40):
+        if kl_hi <= target_kl or hi <= 1e-30:
+            break
+        lo, kl_lo, ms_lo, lz_lo = 0.0, 0.0, float(m0["mean_score"]), log_z0
+        if kl_hi > 1.5 * target_kl:
+            b_try = hi * 0.25
+            kl_try, ms_try, lz_try = _eval(b_try)
+            if kl_try >= target_kl:
+                hi, kl_hi, ms_hi, lz_hi = b_try, kl_try, ms_try, lz_try
+                continue
+            lo, kl_lo, ms_lo, lz_lo = b_try, kl_try, ms_try, lz_try
+        break
+    while kl_hi < target_kl and hi < b_max:
+        lo, kl_lo, ms_lo, lz_lo = hi, kl_hi, ms_hi, lz_hi
+        hi = min(b_max, hi * 2.0)
         kl_hi, ms_hi, lz_hi = _eval(hi)
 
-    best_b, best_kl, best_ms, best_lz = hi, kl_hi, ms_hi, lz_hi
+    best_b, best_kl, best_ms, best_lz = (
+        (lo, kl_lo, ms_lo, lz_lo)
+        if abs(kl_lo - target_kl) < abs(kl_hi - target_kl)
+        else (hi, kl_hi, ms_hi, lz_hi)
+    )
     if kl_hi >= target_kl:
         for _ in range(max_iter):
-            mid = 0.5 * (lo + hi)
-            kl_m, ms_m, lz_m = _eval(mid)
-            best_b, best_kl, best_ms, best_lz = mid, kl_m, ms_m, lz_m
-            if abs(kl_m - target_kl) <= tol or (hi - lo) <= 1e-6 * max(1.0, mid):
+            width = hi - lo
+            if abs(best_kl - target_kl) <= kl_tol or width <= 1e-12 * max(abs(lo), abs(hi), 1e-30):
                 break
-            if kl_m < target_kl:
-                lo = mid
+            k_lo, k_hi = kl_lo - target_kl, kl_hi - target_kl
+            mid = 0.5 * (lo + hi)
+            if k_hi > k_lo + 1e-12:
+                sec = lo - k_lo * width / (k_hi - k_lo)
+                cand = sec if (lo + 0.15 * width <= sec <= hi - 0.15 * width) else mid
             else:
-                hi = mid
+                cand = mid
+            kl_m, ms_m, lz_m = _eval(cand)
+            if abs(kl_m - target_kl) < abs(best_kl - target_kl):
+                best_b, best_kl, best_ms, best_lz = cand, kl_m, ms_m, lz_m
+            if kl_m < target_kl:
+                lo, kl_lo, ms_lo, lz_lo = cand, kl_m, ms_m, lz_m
+            else:
+                hi, kl_hi, ms_hi, lz_hi = cand, kl_m, ms_m, lz_m
 
-    reached = bool(kl_hi >= target_kl - tol)
+    reached = bool(kl_hi >= target_kl - kl_tol and abs(best_kl - target_kl) <= max(kl_tol, 2e-2 * max(1.0, target_kl)))
     if not reached:
         warnings.warn(
             f"target_excess_kl_nats={target_kl:g} is not reachable for this table, length and constraints: "
@@ -2904,6 +3336,252 @@ def calibrate_qary_boltzmann_tilt(
 
 
 @torch.no_grad()
+def _calibrate_qary_tilt_with_composition(
+    v: torch.Tensor | np.ndarray,
+    var_len: int,
+    q: int,
+    l: int,
+    *,
+    target_excess_kl_nats: float,
+    forb_lmer: np.ndarray | torch.Tensor | None,
+    forb_init: np.ndarray | torch.Tensor | None,
+    forb_term: np.ndarray | torch.Tensor | None,
+    tol: float,
+    max_iter: int,
+    device: torch.device | str | None,
+    sym_features: np.ndarray | torch.Tensor | Sequence[Sequence[float]],
+    sym_targets: Sequence[float] | np.ndarray,
+    sym_names: Sequence[str] | None,
+    sym_tol: float,
+) -> dict[str, float | bool | list[float]]:
+    """Nested solve behind :func:`calibrate_qary_boltzmann_tilt` when composition targets are set.
+
+    Inner problem (fixed beta): the multipliers ``mu`` minimise the convex dual
+    ``phi(mu) = log Z(beta, mu) - var_len * mu . targets`` whose gradient is the composition
+    residual, by Newton steps with a finite-difference Hessian that is reused between calls and an
+    Armijo line search on ``phi``. Outer problem: a bracketed secant/bisection search on ``beta``.
+    """
+    feats_in = sym_features.detach().cpu().numpy() if isinstance(sym_features, torch.Tensor) else sym_features
+    feats = np.asarray(feats_in, dtype=np.float64)
+    if feats.ndim == 1:
+        feats = feats[None, :]
+    if feats.ndim != 2 or feats.shape[1] != q or feats.shape[0] == 0:
+        raise ValueError(f"sym_features must have shape (J, q={q}) with J >= 1, got {feats.shape}.")
+    targets = np.asarray(sym_targets, dtype=np.float64).reshape(-1)
+    n_f = int(feats.shape[0])
+    if targets.shape[0] != n_f:
+        raise ValueError(f"sym_targets has {targets.shape[0]} entries for {n_f} feature rows.")
+    names = [f"feature{j}" for j in range(n_f)] if sym_names is None else [str(n) for n in sym_names]
+    if len(names) != n_f:
+        raise ValueError(f"sym_names has {len(names)} entries for {n_f} feature rows.")
+    _check_sym_targets(feats, targets, names)
+    n_pos = float(var_len)
+    mu_lim = 40.0
+    fd_eps = 1e-4
+    target_kl = float(target_excess_kl_nats)
+    kl_tol = float(tol) * max(1.0, target_kl)
+    use_sym_tol_ref = [float(sym_tol)]
+
+    def _eval(b: float, mu: np.ndarray) -> dict[str, float | np.ndarray]:
+        mm = qary_debruijn_moments(
+            v, var_len, q, l, forb_lmer=forb_lmer, forb_init=forb_init, forb_term=forb_term,
+            beta=b, device=device, sym_bias=mu @ feats,
+        )
+        tot = feats @ mm["sym_counts"].detach().cpu().numpy()  # E[N_j], j = 1..J
+        return {"ms": float(mm["mean_score"]), "lz": float(mm["log_z"]), "tot": tot, "resid": tot / n_pos - targets}
+
+    def _err(ev: dict[str, float | np.ndarray]) -> float:
+        return float(np.max(np.abs(ev["resid"])))
+
+    def _solve_mu(
+        b: float, mu: np.ndarray, jac: np.ndarray | None, ev: dict[str, float | np.ndarray] | None = None
+    ) -> tuple[np.ndarray, dict[str, float | np.ndarray], np.ndarray | None, bool]:
+        ev = _eval(b, mu) if ev is None else ev
+        mu = np.clip(np.asarray(mu, dtype=np.float64), -mu_lim, mu_lim)
+        fresh = False
+        active_tol = use_sym_tol_ref[0]
+        for _ in range(80):
+            if _err(ev) <= active_tol:
+                return mu, ev, jac, True
+            r = np.asarray(ev["resid"], dtype=np.float64)
+            # Active-set projected Newton: exclude coordinates pinned at +-mu_lim whose descent step pushes outward
+            clamped = ((mu >= mu_lim - 1e-12) & (r < 0.0)) | ((mu <= -mu_lim + 1e-12) & (r > 0.0))
+            free = np.flatnonzero(~clamped)
+            if free.size == 0 or float(np.max(np.abs(r[free]))) <= active_tol:
+                return mu, ev, jac, _err(ev) <= sym_tol
+            if jac is None:
+                jac = np.empty((n_f, n_f), dtype=np.float64)
+                for j in range(n_f):
+                    mu_p = mu.copy()
+                    mu_m = mu.copy()
+                    mu_p[j] += fd_eps
+                    mu_m[j] -= fd_eps
+                    jac[:, j] = (np.asarray(_eval(b, mu_p)["resid"]) - np.asarray(_eval(b, mu_m)["resid"])) / (2.0 * fd_eps)
+                jac = 0.5 * (jac + jac.T)  # = Cov(N) / var_len: symmetric positive semi-definite
+                fresh = True
+            j_ff = jac[np.ix_(free, free)]
+            r_f = r[free]
+            try:
+                step_f = np.linalg.solve(j_ff + 1e-10 * np.eye(free.size), -r_f)
+            except np.linalg.LinAlgError:
+                step_f = -r_f
+            if float(r_f @ step_f) >= 0.0:
+                step_f = -r_f
+            # Coordinate-wise clip so a saturated coordinate cannot crush free coordinates
+            step = np.zeros(n_f, dtype=np.float64)
+            step[free] = np.clip(step_f, -6.0, 6.0)
+            phi0 = float(ev["lz"]) - n_pos * float(mu @ targets)
+            taken = None
+            cand_dirs = [step]
+            sd_step = np.zeros(n_f, dtype=np.float64)
+            sd_step[free] = np.clip(-r_f, -6.0, 6.0)
+            if fresh and float(np.linalg.norm(sd_step - step)) > 1e-12:
+                cand_dirs.append(sd_step)
+            for d_vec in cand_dirs:
+                frac = 1.0
+                for _ in range(16):
+                    mu_new = np.clip(mu + frac * d_vec, -mu_lim, mu_lim)
+                    disp = mu_new - mu
+                    if float(np.max(np.abs(disp))) == 0.0:
+                        break
+                    ev_new = _eval(b, mu_new)
+                    d_phi = (float(ev_new["lz"]) - float(ev["lz"])) - n_pos * float(disp @ targets)
+                    actual_slope = n_pos * float(r @ disp)
+                    if actual_slope < 0.0 and d_phi <= 1e-4 * actual_slope:
+                        taken = (mu_new, ev_new)
+                        break
+                    frac *= 0.5
+                if taken is not None:
+                    break
+            if taken is None:
+                if fresh:
+                    return mu, ev, jac, _err(ev) <= sym_tol
+                jac = None
+                continue
+            free_prev = float(np.max(np.abs(r[free])))
+            free_next = float(np.max(np.abs(np.asarray(taken[1]["resid"])[free])))
+            slow = free_next > 0.5 * free_prev
+            mu, ev = taken
+            fresh = False
+            if slow:
+                jac = None
+        return mu, ev, jac, _err(ev) <= sym_tol
+
+    mu_zero = np.zeros(n_f)
+    ev_flat = _eval(0.0, mu_zero)  # uniform over the allowed sequences
+    mu0, ev0, jac0, ok0 = _solve_mu(0.0, mu_zero, None, ev_flat)
+    comp_kl = max(0.0, float(mu0 @ np.asarray(ev0["tot"])) - (float(ev0["lz"]) - float(ev_flat["lz"])))
+    use_sym_tol_ref[0] = min(
+        float(sym_tol), max(1e-6, 0.2 * kl_tol / max(n_pos * max(1.0, float(np.max(np.abs(mu0)))), 1.0))
+    )
+    if ok0 and _err(ev0) > use_sym_tol_ref[0]:
+        mu0, ev0, jac0, ok0 = _solve_mu(0.0, mu0, jac0, ev0)
+        comp_kl = max(0.0, float(mu0 @ np.asarray(ev0["tot"])) - (float(ev0["lz"]) - float(ev_flat["lz"])))
+
+    def _excess(b: float, mu: np.ndarray, ev: dict[str, float | np.ndarray]) -> float:
+        # exact KL(P_{b, mu} || P_{0, mu0}), whatever is left of the composition residuals
+        return max(
+            0.0,
+            b * float(ev["ms"]) + float((mu - mu0) @ np.asarray(ev["tot"])) - (float(ev["lz"]) - float(ev0["lz"])),
+        )
+
+    def _pack(b: float, mu: np.ndarray, ev: dict, kl: float, reached: bool, ok: bool) -> dict:
+        return {
+            "beta": float(b),
+            "excess_kl_nats": float(kl),
+            "mean_score": float(ev["ms"]),
+            "log_z": float(ev["lz"]),
+            "log_z0": float(ev0["lz"]),
+            "reached_target": bool(reached),
+            "composition_kl_nats": float(comp_kl),
+            "sym_mu": [float(x) for x in mu],
+            "sym_bias": [float(x) for x in mu @ feats],
+            "sym_expected": [float(x) for x in np.asarray(ev["tot"]) / n_pos],
+            "sym_targets": [float(x) for x in targets],
+            "reached_sym_targets": bool(ok),
+        }
+
+    def _warn_composition(ev: dict) -> None:
+        got = ", ".join(f"{n}={x:.4f}" for n, x in zip(names, np.asarray(ev["tot"]) / n_pos))
+        asked = ", ".join(f"{n}={t:g}" for n, t in zip(names, targets))
+        warnings.warn(
+            f"The composition targets ({asked}) are not reachable under these constraints: the multipliers "
+            f"saturated at {got}. Returning that solution; relax the targets or the hazard rules.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+
+    if target_kl <= 1e-12:
+        if not ok0:
+            _warn_composition(ev0)
+        return _pack(0.0, mu0, ev0, 0.0, True, ok0)
+
+    def _at(b: float, seed_mu: np.ndarray, seed_jac: np.ndarray | None) -> tuple[float, np.ndarray, dict, float, bool, np.ndarray | None]:
+        mu, ev, jac, ok = _solve_mu(b, seed_mu, seed_jac)
+        return (b, mu, ev, _excess(b, mu, ev), ok, jac)
+
+    v_sd = float(torch.as_tensor(v, dtype=torch.float64).std().item())
+    scale = 1.0 / max(v_sd, 1e-12)
+    b_max = 1e5 * scale
+
+    lo = (0.0, mu0, ev0, 0.0, ok0, jac0)
+    hi = _at(scale, mu0, jac0)
+    for _ in range(40):
+        if hi[3] <= target_kl or hi[0] <= 1e-30:
+            break
+        if hi[3] > 1.5 * target_kl:
+            b_try = hi[0] * 0.25
+            cur_try = _at(b_try, lo[1], lo[5])
+            if cur_try[3] >= target_kl:
+                hi = cur_try
+                continue
+            lo = cur_try
+        break
+    while hi[3] < target_kl and hi[0] < b_max:
+        lo = hi
+        hi = _at(min(b_max, hi[0] * 2.0), hi[1], hi[5])
+    best = hi
+    if hi[3] >= target_kl:
+        if abs(lo[3] - target_kl) < abs(hi[3] - target_kl):
+            best = lo
+        for _ in range(max_iter):
+            width = hi[0] - lo[0]
+            if abs(best[3] - target_kl) <= kl_tol or width <= 1e-12 * max(abs(lo[0]), abs(hi[0]), 1e-30):
+                break
+            k_lo, k_hi = lo[3] - target_kl, hi[3] - target_kl
+            mid = 0.5 * (lo[0] + hi[0])
+            if k_hi > k_lo + 1e-12:
+                sec = lo[0] - k_lo * width / (k_hi - k_lo)
+                cand = sec if (lo[0] + 0.15 * width <= sec <= hi[0] - 0.15 * width) else mid
+            else:
+                cand = mid
+            ref = lo if abs(cand - lo[0]) <= abs(hi[0] - cand) else hi
+            cur = _at(cand, ref[1], ref[5])
+            if abs(cur[3] - target_kl) < abs(best[3] - target_kl):
+                best = cur
+            if cur[3] < target_kl:
+                lo = cur
+            else:
+                hi = cur
+
+    reached = bool(hi[3] >= target_kl - kl_tol and abs(best[3] - target_kl) <= max(kl_tol, 2e-2 * max(1.0, target_kl)))
+    ok_all = bool(ok0 and best[4])
+    if not reached:
+        warnings.warn(
+            f"target_excess_kl_nats={target_kl:g} is not reachable for this table, length and constraints: "
+            f"the tilt saturated at beta={best[0]:g} with {best[3]:.4g} nats (the distribution has collapsed "
+            "onto the highest-scoring allowed sequences). Returning that saturated solution; lower the target.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    if not ok0:
+        _warn_composition(ev0)
+    elif not best[4]:
+        _warn_composition(best[2])
+    return _pack(best[0], best[1], best[2], best[3], reached, ok_all)
+
+
+@torch.no_grad()
 def qary_debruijn_boltzmann_sample(
     v: torch.Tensor | np.ndarray,
     var_len: int,
@@ -2917,13 +3595,19 @@ def qary_debruijn_boltzmann_sample(
     forb_term: np.ndarray | torch.Tensor | None = None,
     seed: int = 42,
     device: torch.device | str | None = None,
+    sym_bias: torch.Tensor | np.ndarray | Sequence[float] | None = None,
 ) -> tuple[list[str], dict[str, float]]:
-    """Draw exact i.i.d. probes from the tilted flat q^(l-1) de Bruijn Boltzmann distribution."""
+    """Draw exact i.i.d. probes from the tilted flat q^(l-1) de Bruijn Boltzmann distribution.
+
+    ``sym_bias`` is the optional ``(q,)`` per-symbol composition log-weight returned as
+    ``sym_bias`` by :func:`calibrate_qary_boltzmann_tilt`.
+    """
     dev = torch.device(
         "cuda" if (device is None and torch.cuda.is_available()) else (device or "cpu")
     )
     mm = qary_debruijn_moments(
-        v, var_len, q, l, forb_lmer=forb_lmer, forb_init=forb_init, forb_term=forb_term, beta=beta, device=dev
+        v, var_len, q, l, forb_lmer=forb_lmer, forb_init=forb_init, forb_term=forb_term, beta=beta, device=dev,
+        sym_bias=sym_bias,
     )
     bwd_hist: list[torch.Tensor] = mm["bwd"]  # type: ignore[assignment]
     edge_w: torch.Tensor = mm["edge_w"]       # type: ignore[assignment]
@@ -2989,6 +3673,8 @@ def design_focused_pbm_probes(
     min_loop: int = 3,
     unique: bool = False,
     max_resample_rounds: int = 16,
+    target_mod_frac: float | None = None,
+    mod_symbols: str | Sequence[str] | None = None,
 ) -> tuple[list[str], dict[str, float | bool | int | str | None]]:
     """Design a Pilot-to-Focused DNA (q=4) or modified-base (e.g. q=6 5mC) PBM library.
 
@@ -3007,9 +3693,11 @@ def design_focused_pbm_probes(
         var_len: Length of the variable region to design.
         target_excess_kl_nats: Information budget (nats) above neutral background (typical: 2-8).
             If it cannot be reached a RuntimeWarning is raised and `reached_target` is False.
-        target_gc: Target GC fraction. `"auto"` (default) is 0.5 for 4-letter ACGT DNA and no GC
-            target otherwise. GC targeting exists only for ACGT; a number passed with another
-            alphabet raises a ValueError (pass None).
+        target_gc: Target G+C fraction of the variable region. `"auto"` (default) is 0.5 for
+            4-letter ACGT DNA and no GC target otherwise. On any other alphabet a number targets the
+            *chemical* G+C content (`chem_map`: in ``ACMWGT`` the symbols C, M, W and G all count),
+            solved exactly by a Lagrange multiplier on the base-q graph; a custom alphabet without a
+            `chem_map` raises a ValueError.
         max_homopolymer: Max allowed homopolymer run length (e.g., 4 bans 5-mers, 3 bans 4-mers).
             Set None to disable homopolymer banning.
         forbidden_patterns: Extra motifs/primer seeds (+ RC) to ban; matched literally.
@@ -3030,11 +3718,22 @@ def design_focused_pbm_probes(
         min_loop: Minimum hairpin loop length when ``stem_len`` is set (default ``3``).
         unique: If True, reject exact duplicate probes during sampling so all ``n_probes`` are unique.
         max_resample_rounds: Maximum batch rejection-sampling rounds when ``stem_len`` or ``unique`` is active.
+        target_mod_frac: Target share of variable-region positions that hold a modified symbol
+            (modified-base alphabets only), e.g. ``0.15``. A uniform ``ACMWGT`` design sits at 1/3.
+            Solved exactly, alone or together with ``target_gc``.
+        mod_symbols: The symbols counted as modified for ``target_mod_frac``. Default: every symbol
+            whose letter differs from its chemical base (``"MW"`` for ``ACMWGT``, i.e. a methyl on
+            either strand); pass ``"M"`` to count only modified bases on the synthesised strand.
 
     Returns:
         (probes, calibration_info). `calibration_info` includes `reached_target`, `hazard_identity`
         and `full_probe_run_violation_rate` (probes whose full sequence, flanks included, still has
         a run longer than `max_homopolymer` at the chosen identity, e.g. one inside a fixed flank).
+        With composition targets on a base-q alphabet it also holds, per control (`gc`, `mod`):
+        the multiplier (`mu_gc`, `mu_mod`), the exact expectation under the sampling law
+        (`expected_gc`, `expected_mod_frac`), the fraction realised in the drawn probes
+        (`realized_gc_frac`, `realized_mod_frac`), `reached_composition_targets`, and
+        `composition_kl_nats` (what the composition constraint alone costs, in nats).
     """
     if int(n_probes) <= 0:
         raise ValueError(f"Expected n_probes > 0, got {n_probes}.")
@@ -3102,21 +3801,50 @@ def design_focused_pbm_probes(
                 use_dna4_fast = True
                 v_raw = _permute_acgt_table_to_agct(v_raw, l)
 
+    chem = _resolve_hazard_identity(alpha_u, comp_t, hazard_identity, chem_map)
+    if mod_symbols is not None:
+        resolve_mod_symbols(alpha_u, comp_t, chem_map, mod_symbols)
     if not use_dna4_fast:
         if p0 is not None:
             raise ValueError(
                 f"p0 (a Markov background) is implemented for 4-letter ACGT DNA only, not {alpha_u!r}; pass p0=None."
             )
-        if target_gc is not None and target_gc != "auto":
-            raise ValueError(
-                f"target_gc={target_gc!r} cannot be applied to alphabet {alpha_u!r}: GC targeting is implemented "
-                "for 4-letter ACGT DNA only. Pass target_gc=None (check the result with audit_pbm_probes, "
-                "which reports chem_gc_frac)."
-            )
         gc_target: float | None = None
+        comp_names, comp_feats, comp_targets = _composition_features(
+            alpha_u,
+            comp_t,
+            chem_map,
+            None if (target_gc is None or target_gc == "auto") else float(target_gc),
+            target_mod_frac,
+            mod_symbols,
+        )
     else:
         gc_target = 0.5 if target_gc == "auto" else (None if target_gc is None else float(target_gc))
-    chem = _resolve_hazard_identity(alpha_u, comp_t, hazard_identity, chem_map)
+        has_non_default_gc_map = (
+            chem is not None and not chem.is_identity and any(b in "ACGT" for b in chem.chem_map)
+        )
+        route_mod_acgt = target_mod_frac is not None and mod_symbols is not None
+        if target_mod_frac is not None and mod_symbols is None:
+            raise ValueError(
+                "target_mod_frac needs a modified-base alphabet (e.g. 'ACMWGT'); 4-letter ACGT DNA has no "
+                "modified symbols."
+            )
+        right_flank_tmp = f"{clamp_3p}{primer_3p}"
+        has_rules_tmp = max_hp is not None or len(forbidden_patterns) > 0
+        if p0 is None and (has_non_default_gc_map or route_mod_acgt or (has_rules_tmp and l < 3)):
+            use_dna4_fast = False
+            v_raw = _permute_acgt_table_to_agct(v_raw, l)
+            comp_names, comp_feats, comp_targets = _composition_features(
+                alpha_u,
+                comp_t,
+                chem_map,
+                gc_target,
+                target_mod_frac,
+                mod_symbols,
+            )
+            gc_target = None
+        else:
+            comp_names, comp_feats, comp_targets = [], np.zeros((0, 4)), np.zeros(0)
     right_flank_full = f"{clamp_3p}{primer_3p}"
     has_rules = max_hp is not None or len(forbidden_patterns) > 0
     if st_len is not None:
@@ -3149,11 +3877,6 @@ def design_focused_pbm_probes(
         v_use = v_raw
 
     custom_dna_chem = use_dna4_fast and has_rules and chem is not None and not chem.is_identity
-    if custom_dna_chem and l < 3 and p0 is None and gc_target is None:
-        # 4**2 = 16 cannot be packed into a 32-bit word; route through the general base-q path.
-        # ACGT_TO_AGCT is an involution, so this converts AGCT back to ACGT order.
-        use_dna4_fast = False
-        v_use = _permute_acgt_table_to_agct(v_use, l)
 
     if use_dna4_fast:
         n_states = 1 << (2 * (l - 1))
@@ -3280,7 +4003,11 @@ def design_focused_pbm_probes(
             forb_term=forb_t,
             tol=5e-3,
             device=dev,
+            sym_features=comp_feats if comp_names else None,
+            sym_targets=comp_targets if comp_names else None,
+            sym_names=comp_names if comp_names else None,
         )
+        sym_bias_use = cal.get("sym_bias") if comp_names else None
 
         def _draw_var_seqs(n_draw: int, cur_seed: int) -> list[str]:
             drawn_s, _ = qary_debruijn_boltzmann_sample(
@@ -3296,13 +4023,30 @@ def design_focused_pbm_probes(
                 forb_term=forb_t,
                 seed=cur_seed,
                 device=dev,
+                sym_bias=sym_bias_use,
             )
             return drawn_s
 
     cal_out: dict[str, float | bool | int | str | None] = {
-        k: (bool(val) if isinstance(val, bool) else float(val)) for k, val in cal.items()
+        k: (bool(val) if isinstance(val, bool) else float(val))
+        for k, val in cal.items()
+        if not isinstance(val, (list, tuple))
     }
     cal_out["hazard_identity"] = hazard_identity
+    _comp_keys = {"gc": ("mu_gc", "expected_gc", "target_gc"), "mod": ("mu_mod", "expected_mod_frac", "target_mod_frac")}
+    if use_dna4_fast and gc_target is not None:
+        cal_out["target_gc"] = float(gc_target)
+        cal_out["composition_kl_nats"] = float(cal.get("base_kl_p0_nats", 0.0))
+        cal_out["reached_composition_targets"] = bool(cal.get("reached_gc", True))
+    elif not use_dna4_fast and comp_names:
+        for j, name in enumerate(comp_names):
+            k_mu, k_exp, k_tgt = _comp_keys[name]
+            cal_out[k_mu] = float(cal["sym_mu"][j])          # type: ignore[index]
+            cal_out[k_exp] = float(cal["sym_expected"][j])   # type: ignore[index]
+            cal_out[k_tgt] = float(comp_targets[j])
+        cal_out["reached_composition_targets"] = bool(cal_out.pop("reached_sym_targets"))
+        if "mod" in comp_names:
+            cal_out["mod_symbols"] = resolve_mod_symbols(alpha_u, comp_t, chem_map, mod_symbols)
 
     has_flanks = bool(clamp_5p or clamp_3p or primer_3p)
     if st_len is None and not unique:
@@ -3378,6 +4122,39 @@ def design_focused_pbm_probes(
         if unique:
             cal_out["unique"] = True
             cal_out["n_unique_probes"] = len(probes)
+
+    if len(probes) > 0:
+        v0 = len(clamp_5p)
+        if use_dna4_fast and gc_target is not None:
+            var_arr = encode_qary_seqs([p[v0 : v0 + int(var_len)] for p in probes], alphabet=DNA4_ALPHABET)
+            realized_gc = float(((var_arr == 1) | (var_arr == 2)).mean())
+            cal_out["realized_gc_frac"] = realized_gc
+            if st_len is not None or unique:
+                exp_gc = float(cal_out.get("expected_gc", gc_target))
+                drift_lim = max(0.03, 5.0 * math.sqrt(0.25 / max(1, len(probes) * int(var_len))))
+                if abs(realized_gc - exp_gc) > drift_lim:
+                    warnings.warn(
+                        f"Rejection sampling (stem_len={st_len}, unique={unique}) shifted variable-region GC "
+                        f"from expected {exp_gc:.3f} to realized {realized_gc:.3f}.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+        elif not use_dna4_fast and comp_names:
+            var_arr = encode_qary_seqs([p[v0 : v0 + int(var_len)] for p in probes], alphabet=alpha_u)
+            drift_lim = max(0.03, 5.0 * math.sqrt(0.25 / max(1, len(probes) * int(var_len))))
+            for j, name in enumerate(comp_names):
+                real_v = float(comp_feats[j][var_arr].mean())
+                cal_out[f"realized_{name}_frac"] = real_v
+                if st_len is not None or unique:
+                    k_exp = _comp_keys[name][1]
+                    exp_v = float(cal_out.get(k_exp, comp_targets[j]))
+                    if abs(real_v - exp_v) > drift_lim:
+                        warnings.warn(
+                            f"Rejection sampling (stem_len={st_len}, unique={unique}) shifted variable-region "
+                            f"{name} fraction from expected {exp_v:.3f} to realized {real_v:.3f}.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
 
     # Post-condition on the finished probes (flanks included), judged at the chosen identity
     if max_hp is not None and len(probes) > 0:

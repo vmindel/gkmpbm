@@ -1212,11 +1212,16 @@ def calibrate_boltzmann_tilt(
         raise ValueError("Specify beta, target_score, target_kl_nats, or target_excess_kl_nats.")
     if target_gc is not None and not (0.0 < float(target_gc) < 1.0):
         raise ValueError(f"Expected target_gc in (0, 1), got {target_gc}.")
-    if target_kl_nats is not None and float(target_kl_nats) < 0.0:
-        raise ValueError(f"Expected target_kl_nats >= 0, got {target_kl_nats}.")
-    if target_excess_kl_nats is not None and float(target_excess_kl_nats) < 0.0:
-        raise ValueError(f"Expected target_excess_kl_nats >= 0, got {target_excess_kl_nats}.")
+    if target_kl_nats is not None and (not math.isfinite(float(target_kl_nats)) or float(target_kl_nats) < 0.0):
+        raise ValueError(f"Expected finite target_kl_nats >= 0, got {target_kl_nats}.")
+    if target_excess_kl_nats is not None and (
+        not math.isfinite(float(target_excess_kl_nats)) or float(target_excess_kl_nats) < 0.0
+    ):
+        raise ValueError(f"Expected finite target_excess_kl_nats >= 0, got {target_excess_kl_nats}.")
+    if not math.isfinite(float(tol)) or float(tol) <= 0.0:
+        raise ValueError(f"Expected finite tol > 0, got {tol}.")
 
+    mu_gc_lim = 30.0
     last_mu = [0.0]
     search_dtype = torch.float32 if float(tol) >= 5e-4 else torch.float64
 
@@ -1239,27 +1244,27 @@ def calibrate_boltzmann_tilt(
         )
 
     def _finalize_f64(b_val: float, m_val: float) -> tuple[float, dict[str, float]]:
-        """Verify converged (beta, mu_gc) in exact float64, with up to 2 GC polish steps if needed."""
+        """Verify converged (beta, mu_gc) in exact float64, with up to 8 GC polish steps if needed."""
         res = _eval(b_val, m_val, eval_dtype=torch.float64)
         if target_gc is None or abs(res["expected_gc"] - target_gc) <= tol:
             return float(m_val), res
-        # Safeguarded 2-step float64 secant/bisection polish around m_val
+        # Safeguarded float64 secant/bisection polish around m_val
         mu_cur = float(m_val)
         step = 0.05 if res["expected_gc"] < target_gc else -0.05
-        mu_alt = max(-12.0, min(12.0, mu_cur + step))
+        mu_alt = max(-mu_gc_lim, min(mu_gc_lim, mu_cur + step))
         res_alt = _eval(b_val, mu_alt, eval_dtype=torch.float64)
         best_m, best_r = (
             (mu_cur, res)
             if abs(res["expected_gc"] - target_gc) <= abs(res_alt["expected_gc"] - target_gc)
             else (mu_alt, res_alt)
         )
-        for _ in range(2):
+        for _ in range(8):
             if abs(best_r["expected_gc"] - target_gc) <= tol:
                 break
             dg = res_alt["expected_gc"] - res["expected_gc"]
             if abs(dg) > 1e-12:
                 cand = mu_cur - (res["expected_gc"] - target_gc) * (mu_alt - mu_cur) / dg
-                cand = max(-12.0, min(12.0, float(cand)))
+                cand = max(-mu_gc_lim, min(mu_gc_lim, float(cand)))
             else:
                 cand = 0.5 * (mu_cur + mu_alt)
             res_c = _eval(b_val, cand, eval_dtype=torch.float64)
@@ -1269,6 +1274,19 @@ def calibrate_boltzmann_tilt(
             mu_alt, res_alt = cand, res_c
         return float(best_m), best_r
 
+    def _check_gc(r_f64: dict[str, float]) -> bool:
+        if target_gc is None:
+            return True
+        ok_gc = bool(abs(r_f64["expected_gc"] - target_gc) <= max(float(tol), 2e-3))
+        if not ok_gc:
+            warnings.warn(
+                f"target_gc={float(target_gc):g} is not reachable under these constraints: "
+                f"mu_gc saturated with expected_gc={r_f64['expected_gc']:.4f}. Returning that solution.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return ok_gc
+
     def _solve_gc(b_val: float) -> tuple[float, dict[str, float]]:
         if target_gc is None:
             return 0.0, _eval(b_val, 0.0)
@@ -1277,29 +1295,29 @@ def calibrate_boltzmann_tilt(
         if abs(res["expected_gc"] - target_gc) <= tol:
             return mu, res
 
-        # Establish strictly monotone bracket around warm start (guaranteed <= 5 steps regardless of mu sign)
+        # Establish strictly monotone bracket around warm start (guaranteed <= 6 steps regardless of mu sign)
         if res["expected_gc"] < target_gc:
             lo = mu
             res_lo = res
             delta = 1.0
-            step_hi = min(12.0, lo + delta)
+            step_hi = min(mu_gc_lim, lo + delta)
             res_hi = _eval(b_val, step_hi)
-            while res_hi["expected_gc"] < target_gc and step_hi < 12.0:
+            while res_hi["expected_gc"] < target_gc and step_hi < mu_gc_lim:
                 lo, res_lo = step_hi, res_hi
                 delta *= 2.0
-                step_hi = min(12.0, lo + delta)
+                step_hi = min(mu_gc_lim, lo + delta)
                 res_hi = _eval(b_val, step_hi)
             hi = step_hi
         else:
             hi = mu
             res_hi = res
             delta = 1.0
-            step_lo = max(-12.0, hi - delta)
+            step_lo = max(-mu_gc_lim, hi - delta)
             res_lo = _eval(b_val, step_lo)
-            while res_lo["expected_gc"] > target_gc and step_lo > -12.0:
+            while res_lo["expected_gc"] > target_gc and step_lo > -mu_gc_lim:
                 hi, res_hi = step_lo, res_lo
                 delta *= 2.0
-                step_lo = max(-12.0, hi - delta)
+                step_lo = max(-mu_gc_lim, hi - delta)
                 res_lo = _eval(b_val, step_lo)
             lo = step_lo
 
@@ -1342,12 +1360,14 @@ def calibrate_boltzmann_tilt(
         if kl_target <= base_kl + 1e-12:
             mu0_f64, r0_f64 = _finalize_f64(0.0, mu0)
             base_kl_f64 = float(r0_f64["kl_p0_nats"])
+            reached_gc = _check_gc(r0_f64)
             return {
                 "beta": 0.0,
                 "mu_gc": float(mu0_f64),
                 "base_kl_p0_nats": base_kl_f64,
                 "excess_kl_nats": 0.0,
                 "reached_target": True,
+                "reached_gc": reached_gc,
                 **r0_f64,
             }
 
@@ -1391,10 +1411,16 @@ def calibrate_boltzmann_tilt(
             else:
                 b_hi, mu_hi, r_hi = cand_b, cand_mu, cand_r
 
-        _, r0_f64 = _finalize_f64(0.0, mu0)
+        mu0_f64, r0_f64 = _finalize_f64(0.0, mu0)
         base_kl_f64 = float(r0_f64["kl_p0_nats"])
         best_mu_f64, best_r_f64 = _finalize_f64(best_b, best_mu)
-        excess_f64 = max(0.0, float(best_r_f64["kl_p0_nats"] - base_kl_f64))
+        excess_f64 = max(
+            0.0,
+            float(best_b) * float(best_r_f64["mean_score"])
+            + float(best_mu_f64 - mu0_f64) * float(length) * float(best_r_f64["expected_gc"])
+            - (float(best_r_f64["log_z"]) - float(r0_f64["log_z"])),
+        )
+        reached_gc = _check_gc(best_r_f64)
         if not kl_reachable:
             what = "target_excess_kl_nats" if target_excess_kl_nats is not None else "target_kl_nats"
             asked = float(target_excess_kl_nats) if target_excess_kl_nats is not None else float(target_kl_nats)
@@ -1412,6 +1438,7 @@ def calibrate_boltzmann_tilt(
             "base_kl_p0_nats": base_kl_f64,
             "excess_kl_nats": excess_f64,
             "reached_target": kl_reachable,
+            "reached_gc": reached_gc,
             **best_r_f64,
         }
 
@@ -1419,7 +1446,8 @@ def calibrate_boltzmann_tilt(
         assert beta is not None
         mu_star, _ = _solve_gc(float(beta))
         mu_f64, mom_f64 = _finalize_f64(float(beta), mu_star)
-        return {"beta": float(beta), "mu_gc": float(mu_f64), "reached_target": True, **mom_f64}
+        reached_gc = _check_gc(mom_f64)
+        return {"beta": float(beta), "mu_gc": float(mu_f64), "reached_target": True, "reached_gc": reached_gc, **mom_f64}
 
     # Outer monotone solve on beta for target_score (with inner GC lock)
     score_tol = tol * max(1.0, abs(float(target_score)))
@@ -1478,6 +1506,7 @@ def calibrate_boltzmann_tilt(
         r_lo["mean_score"] - score_tol <= target_score <= r_hi["mean_score"] + score_tol
     ) or abs(best_r["mean_score"] - target_score) <= score_tol
     best_mu_f64, best_r_f64 = _finalize_f64(best_b, best_mu)
+    reached_gc = _check_gc(best_r_f64)
     if not score_reachable:
         warnings.warn(
             f"target_score={float(target_score):g} is not reachable for this table, length and constraints: "
@@ -1490,5 +1519,6 @@ def calibrate_boltzmann_tilt(
         "beta": float(best_b),
         "mu_gc": float(best_mu_f64),
         "reached_target": score_reachable,
+        "reached_gc": reached_gc,
         **best_r_f64,
     }

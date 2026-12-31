@@ -221,13 +221,18 @@ def test_unreachable_information_budget_warns_on_both_paths():
     assert cal_dna["reached_target"] is True and cal_dna["excess_kl_nats"] == pytest.approx(2.0, abs=0.05)
 
 
-def test_gc_target_and_markov_background_are_refused_for_other_alphabets():
+def test_gc_target_on_other_alphabets_and_markov_background_refusal():
     rng = np.random.default_rng(5)
     v6 = rng.normal(size=6**4).astype(np.float32)
     kw = dict(alphabet=MOD_5MC_ALPHABET, comp=MOD_5MC_COMP, n_probes=20, var_len=12, target_excess_kl_nats=0.0,
               max_homopolymer=3, sharpen_sigma_mult=0.0, device="cpu")
-    with pytest.raises(ValueError, match="GC targeting"):
-        design_focused_pbm_probes(v6, target_gc=0.5, **kw)
+    # since 0.3.0 a number targets the chemical G+C content (C, M, W, G) on a modified-base alphabet
+    probes, cal = design_focused_pbm_probes(v6, target_gc=0.5, **kw)
+    assert len(probes) == 20 and cal["expected_gc"] == pytest.approx(0.5, abs=2e-3)
+    with pytest.raises(ValueError, match="chem_map"):  # an alphabet with unknown chemistry still cannot be GC-targeted
+        design_focused_pbm_probes(
+            rng.normal(size=6**4).astype(np.float32), target_gc=0.5, **{**kw, "alphabet": "ACGTYZ", "comp": (3, 2, 1, 0, 5, 4)}
+        )
     p0 = BackgroundMarkovModel(
         l=4,
         log_p0_init=torch.zeros(4**3, dtype=torch.float64),
@@ -422,7 +427,7 @@ def test_cli_exposes_the_hazard_identity_and_reports_both_rates(tmp_path, capsys
         assert model_pt.exists()
         capsys.readouterr()
 
-    # design-focused: an explicit --gc with a modified-base model is refused instead of ignored
+    # design-focused: an explicit --gc with a modified-base model targets the chemical G+C content
     seqs6 = ["".join(rng.choice(list(MOD_5MC_ALPHABET), size=20)) for _ in range(300)]
     y6 = np.array([2.0 * ("CTTCMG" in s) for s in seqs6]) + rng.normal(0, 0.2, size=300)
     fit6_csv = tmp_path / "fit6.csv"
@@ -431,9 +436,12 @@ def test_cli_exposes_the_hazard_identity_and_reports_both_rates(tmp_path, capsys
     cli_main(["fit", "--csv", str(fit6_csv), "--alphabet", MOD_5MC_ALPHABET, "--l", "5", "--k", "3", "--linear",
               "--top-lmers", "0", "--device", "cpu", "--save-model", str(mod_pt)])
     foc_csv = tmp_path / "foc.csv"
-    with pytest.raises(ValueError, match="GC targeting"):
-        cli_main(["design-focused", "--model", str(mod_pt), "--n-probes", "30", "--var-len", "14", "--gc", "0.5",
-                  "--device", "cpu", "--out", str(foc_csv)])
+    capsys.readouterr()
+    cli_main(["design-focused", "--model", str(mod_pt), "--n-probes", "30", "--var-len", "14", "--gc", "0.5",
+              "--kl-nats", "1.0", "--device", "cpu", "--out", str(foc_csv)])
+    printed = capsys.readouterr().out
+    gc_cal = json.loads(printed[printed.index("{") :])
+    assert gc_cal["expected_gc"] == pytest.approx(0.5, abs=2e-3) and gc_cal["reached_composition_targets"] is True
     cli_main(["design-focused", "--model", str(mod_pt), "--n-probes", "30", "--var-len", "14", "--kl-nats", "1.0",
               "--hazard-identity", "chemical", "--clamp-5p", "GCG", "--clamp-3p", "GCG", "--device", "cpu",
               "--out", str(foc_csv)])

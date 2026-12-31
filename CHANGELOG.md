@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.3.0
+
+Five additions around the experiment itself: composition control in focused design on modified
+alphabets, held-out validation with penalty selection, order-ready chip assembly and vendor export,
+scanner readers with slide normalization, and interpretation tables and figures. Existing calls are
+unchanged, with one deliberate exception listed under *Changed*; `0.1.0`–`0.2.2` checkpoints load
+and predict as before.
+
+### Added
+
+* **Chemical G+C and modified-base density targets on any alphabet.** `design_focused_pbm_probes`
+  accepts a numeric `target_gc` on non-DNA alphabets (chemical G+C: `C`, `M`, `W`, `G` on `ACMWGT`)
+  and new `target_mod_frac` / `mod_symbols` (`--gc`, `--mod-frac`, `--mod-symbols` in
+  `gkmpbm design-focused`). Each target adds one Lagrange multiplier to the flat de Bruijn sampler,
+  solved jointly with `beta`, so the expected composition of the variable region equals the target
+  and `target_excess_kl_nats` is measured from the composition-matched background. The calibration
+  result gains `mu_gc`, `mu_mod`, `expected_gc`, `expected_mod_frac`, `realized_gc_frac`,
+  `realized_mod_frac`, `reached_composition_targets`, `composition_kl_nats` (and `target_gc`,
+  `realized_gc_frac`, `composition_kl_nats`, `reached_composition_targets` on the 4-letter DNA path
+  too). Lower level:
+  `calibrate_qary_boltzmann_tilt(sym_features=, sym_targets=)`, `sym_bias=` in
+  `qary_debruijn_moments` (exported at top level) / `qary_debruijn_boltzmann_sample`, and `sym_counts` (expected symbol
+  counts) in the moments. `audit_pbm_probes` reports `mod_frac` / `mod_frac_var`; new
+  `resolve_mod_symbols`. Measured (10,000 probes, 25 bp, `GCG` clamps, chemical runs, 4 nats,
+  random `6^8` table): 64.7% G+C / 32.5% modified without targets, 50.0% / 15.1% with
+  `target_gc=0.50, target_mod_frac=0.15`; 1.5 s instead of 0.65 s on an A40, 12 s instead of 6 s
+  on 4 CPU threads.
+* **Held-out validation and penalty selection.** `fit(..., val_frac=, val_seed=)` on
+  `OccupancyGkmModel` and `fit_ridge(..., val_frac=, val_seed=)` on `QaryPrimalGkmModel` (as well as
+  `PrimalGkmModel.fit_ridge` and `BiophysicalPwmBaseline.fit`) add
+  held-out `val_r`, `val_rho`, `val_top_precision`, `val_kmer_median_r`, `val_kmer_median_rho`,
+  `val_mse` to the fit result. New `fit_cv` (single split or K folds, `lam` as a value, a list or
+  `"auto"`, `select_by`, `refit`, `fit_seed`, out-of-fold predictions aligned to a common scale) for all four model classes, plus
+  `evaluate_pbm_model`, `pbm_fit_metrics`, `kmer_median_table`, `DEFAULT_LAM_GRIDS`,
+  `FIT_SELECT_METRICS`. Identical sequences and reverse-complement twins (on double-stranded models) never straddle a split. CLI: `gkmpbm fit --val-frac`,
+  `--cv-folds`, `--lam auto`, `--lam-grid`, `--select-by`, `--no-refit`, `--val-seed`, `--kmer-k`.
+* **Chip assembly and order export.** `assemble_chip` (replicates under unique IDs, generated or
+  supplied negative and positive controls, exact filling of an Agilent format or any feature count,
+  random or blocked layout, optional `stem_len`/`min_loop`/`forbidden_patterns` filtering for controls) and `export_order` (`vendor="agilent"`, `"idt"`, `"pool"`,
+  `"generic"`; `strands="top"`, `"both"`, `"hairpin"`; vendor-sequence deduplication), with `AGILENT_FORMATS`, `IDT_MOD_CODES`,
+  `ORDER_VENDORS`, `to_vendor_sequence` (all exported from `gkmpbm`). CLI: `gkmpbm export-order`.
+* **Scanner readers and slide normalization.** `read_gpr`, `read_agilent_fe`, `read_scan`, and
+  `normalize_pbm_slide` (local background, flagged and saturated spots, DNA-channel normalization
+  by trinucleotide regression or plain ratio, 2-D median detrending, per-block processing, median
+  over replicate spots, a QC summary). CLI: `gkmpbm read-scan`.
+* **Interpretation and figures.** `ism`, `modification_scan`, `energy_matrix`
+  (ΔΔG in kT for the occupancy model and the PWM baseline, signal change for the linear models),
+  and, with matplotlib, `plot_energy_logo`, `plot_ism_heatmap`, `plot_modification_scan`,
+  `plot_fit_diagnostics` (`gkmpbm.plotting`). CLI: `gkmpbm ism` (`--mod-scan`, `--plot`, `--logo`)
+  and `gkmpbm fit --diagnostics-plot`. New optional dependency group `plot` (`matplotlib>=3.5`,
+  also added to `dev`); the package imports without it.
+* `examples/04_wetlab_last_mile.py` runs all of the above on simulated data.
+
+### Changed
+
+* **A numeric `target_gc` on a non-DNA alphabet is now honoured instead of refused.** Up to 0.2.2
+  it raised `ValueError("GC targeting ...")`; it now targets chemical G+C (and still raises, with a
+  message naming `chem_map`, on a custom alphabet whose chemical bases are unknown). The default
+  `target_gc="auto"` is unchanged: 0.5 for `ACGT`, no target otherwise. `p0` remains DNA-only.
+* `gkmpbm fit --lam` accepts `auto` in addition to a number.
+
+### Known limits
+
+* The scanner readers and `normalize_pbm_slide` were tested on simulated files written in the
+  GenePix and Feature Extraction layouts, not on real scans, and have not been compared with the
+  Universal PBM Analysis Suite.
+* `AGILENT_FORMATS[...]["user_features"]` are defaults for custom gene-expression designs; check
+  them against the count your design tool shows and override with `n_features`.
+* `IDT_MOD_CODES` covers 5-methyl-dC and 5-hydroxymethyl-dC; other modifications need `mod_codes`.
+  Vendor order templates (IDT oPools, Twist) are not reproduced: `vendor="pool"` writes the two
+  generic columns.
+* Composition targets are met in expectation over the variable region, not per probe, and not by
+  the universal or constrained designers.
+
 ## 0.2.2
 
 Adds optional pre-fit response transformation and outlier-clipping knobs, focused-design hairpin-stem

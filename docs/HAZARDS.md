@@ -214,7 +214,8 @@ Reading the numbers:
   strand, in any mixture of methylation states. If such sites matter for your factor, raise
   `max_homopolymer` or keep the symbol rule and accept the hazards the audit lists.
 * **G+C stays high either way** (two thirds of a uniform 6-letter variable region is G or C
-  chemically, 73% with `GCG` clamps). Neither rule targets composition.
+  chemically, 73% with `GCG` clamps). Neither rule targets composition; in focused design
+  `target_gc` and `target_mod_frac` do (see below).
 * **Repair always costs some 7-mer coverage**, under either rule: each substitution overwrites up
   to seven 7-mers that the cycle had placed there. This is reported as `k7_valid_uncovered_nonpal`
   and `k7_chem_valid_uncovered_nonpal`.
@@ -223,7 +224,16 @@ Focused 5mC design (10,000 probes, 25 bp, `GCG` clamps, `max_homopolymer=3`, 4 n
 pilot model): under the symbol rule 22.6% of probes have a chemical run of four or more (13.8% a
 G-run); under the chemical rule 0.0%. The information target was reached in both cases (4.00 nats)
 and the share of probes carrying the pilot's strong methylated site was the same (16.4% and 16.3%).
-Chemical-level stems stayed at 8.9% in both, because focused design does not constrain stems.
+Chemical-level stems stayed at 8.9% in both, because focused design does not constrain stems
+unless `stem_len` is passed.
+
+Composition in focused 5mC design (10,000 probes, 25 bp, `GCG` clamps, `max_homopolymer=3`,
+chemical rule, 4 nats, a random `6^8` table; version 0.3.0): without composition targets the
+variable region is 64.7% G+C chemically and 32.5% modified bases (`M` or `W`); with
+`target_gc=0.50, target_mod_frac=0.15` it is 50.0% and 15.1%, and with `target_gc=0.45,
+target_mod_frac=0.10` 45.0% and 9.95%. The chemical run rule held at 0.0% and the information
+target was reached (4.00 nats) in every case. The targets describe the variable region: with the
+`GCG` clamps the full probe at a 50% variable region is about 60% G+C.
 
 DNA focused design (200,000 probes, `max_homopolymer=4`, primer `GTCTTGAT...`): runs of five formed
 across the variable-region/primer junction in 642 probes before junctions were handled and in 0
@@ -241,8 +251,11 @@ snippet in section 4.
 * **Imperfect stems** (mismatches, bulges, G·T wobble) and folding energies. A stem is an exact
   reverse-complement match of `stem_len` bases.
 * **Hybridisation between different probes.**
-* **Composition.** GC targeting exists for 4-letter DNA focused design only.
-* **Stems in focused design.** Only runs and forbidden patterns are constrained there.
+* **Composition outside focused design.** `design_focused_pbm_probes` can target chemical G+C and
+  the share of modified symbols on any alphabet (`target_gc`, `target_mod_frac`); the universal and
+  constrained designers do not target composition, and their G+C is whatever the alphabet gives.
+* **Stems in focused design by construction.** Runs and forbidden patterns are excluded exactly;
+  stems are only filtered by rejection when `stem_len` is passed.
 * **Hazards inside fixed sequence.** A run inside a clamp or primer cannot be designed away;
   `design_focused_pbm_probes` reports it as `full_probe_run_violation_rate` and warns.
 * **One threshold per call.** You cannot ask for symbol runs ≤ 3 and chemical runs ≤ 5 in one
