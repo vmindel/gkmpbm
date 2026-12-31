@@ -9,7 +9,14 @@ from .design import (
     sharpen_lmer_table,
 )
 from .encoding import decode_lmer_agct
-from .lmer_table import BASIS_MODES, PrimalGkmModel, load_checkpoint
+from .lmer_table import (
+    BASIS_MODES,
+    RESPONSE_TRANSFORMS,
+    PrimalGkmModel,
+    inverse_transform_response,
+    load_checkpoint,
+    transform_response,
+)
 from .pbm import (
     DEFAULT_CHEM_MAPS,
     DNA4_ALPHABET,
@@ -39,9 +46,10 @@ from .pbm import (
     resolve_chem_identity,
     reverse_complement_qary_str,
     slice_debruijn_to_probes,
+    universal_probes_per_cycle,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "BASIS_MODES",
@@ -51,6 +59,7 @@ __all__ = [
     "HAZARD_IDENTITIES",
     "MOD_5MC_ALPHABET",
     "MOD_5MC_COMP",
+    "RESPONSE_TRANSFORMS",
     "BackgroundMarkovModel",
     "BiophysicalPwmBaseline",
     "ChemIdentity",
@@ -74,6 +83,7 @@ __all__ = [
     "fit_markov_background",
     "flat_debruijn_boltzmann_sample",
     "generate_qary_eulerian_debruijn",
+    "inverse_transform_response",
     "load_checkpoint",
     "project_qary_gkm_to_lmer",
     "project_qary_lmer_to_gkm",
@@ -83,4 +93,6 @@ __all__ = [
     "reverse_complement_qary_str",
     "slice_debruijn_to_probes",
     "sharpen_lmer_table",
+    "transform_response",
+    "universal_probes_per_cycle",
 ]

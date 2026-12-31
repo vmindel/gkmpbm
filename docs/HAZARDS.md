@@ -73,8 +73,9 @@ If your chemistry is different, pass your own map (section 5).
   re-counts hazards on the finished array, and warns if any remain.
 * **`design_focused_pbm_probes`** — samples a focused array in which runs and forbidden patterns
   are **impossible by construction**, including across flank junctions. `hazard_identity` selects
-  the reading of the run rule. Forbidden patterns are always literal. **Stems are not
-  constrained** in focused design; audit the result.
+  the reading of the run and stem rules. Forbidden patterns are always literal. Internal stems are
+  unfiltered by default (`stem_len=None`); pass `stem_len=6` (and optionally `unique=True`) to
+  reject stems and duplicate probes via calibrated batch rejection sampling.
 * **`generate_qary_eulerian_debruijn` + `slice_debruijn_to_probes`** — the raw 1× array. No hazard
   handling. A de Bruijn cycle contains every word once, so every run-containing word is present;
   `prefer_non_homopolymer=True` only concentrates them into fewer probes (about 3% instead of 9%).

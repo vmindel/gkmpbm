@@ -49,6 +49,301 @@ def load_checkpoint(path: str | Path) -> dict:
     return ck
 
 
+RESPONSE_TRANSFORMS = (
+    "none",
+    "asinh",
+    "log1p",
+    "log",
+    "log2",
+    "shifted_log",
+    "sqrt",
+    "rank_normal",
+)
+
+
+def _normalize_response_transform(method: str | None) -> str:
+    m = "none" if method is None else str(method).strip().lower()
+    if m not in RESPONSE_TRANSFORMS:
+        raise ValueError(
+            f"Unknown y_transform {method!r}; choose one of {RESPONSE_TRANSFORMS}."
+        )
+    return m
+
+
+def _fallback_scale(y64: np.ndarray, center: float) -> float:
+    mad_sd = float(np.median(np.abs(y64 - center))) / 0.6744897501960817
+    if math.isfinite(mad_sd) and mad_sd > 1e-12:
+        return mad_sd
+    std = float(np.std(y64))
+    if math.isfinite(std) and std > 1e-12:
+        return std
+    return 1.0
+
+
+def transform_response(
+    y: np.ndarray | torch.Tensor | Sequence[float],
+    method: str | None = "none",
+    *,
+    clip_quantiles: tuple[float, float] | None = None,
+    asinh_cofactor: float | None = None,
+    meta: dict[str, object] | None = None,
+    return_meta: bool = False,
+) -> (
+    np.ndarray
+    | torch.Tensor
+    | tuple[np.ndarray | torch.Tensor, dict[str, object]]
+):
+    """Apply an optional pre-fit response transformation and/or quantile clip.
+
+    Preserves container family (``torch.Tensor`` on its original device vs ``np.ndarray``)
+    and shape, computing internally in float64. Returned metadata dictionaries hold only
+    plain Python values (``str``, ``float``, ``None``, ``list[float]``) so checkpoints stay
+    loadable with ``torch.load(..., weights_only=True)``.
+    """
+    is_torch = isinstance(y, torch.Tensor)
+    if is_torch:
+        dev = y.device
+        out_tdtype = torch.float64 if y.dtype == torch.float64 else torch.float32
+        orig_shape = y.shape
+        y64 = y.detach().cpu().to(torch.float64).numpy().reshape(-1)
+    else:
+        arr = np.asarray(y)
+        out_ndtype = np.float32 if arr.dtype == np.float32 else np.float64
+        orig_shape = arr.shape
+        y64 = arr.astype(np.float64, copy=False).reshape(-1)
+
+    if y64.size > 0 and not bool(np.all(np.isfinite(y64))):
+        raise ValueError("y contains NaN or infinite values.")
+
+    if meta is not None:
+        m = _normalize_response_transform(str(meta.get("method", "none")))
+        clip_bounds = meta.get("clip_bounds")
+        if clip_bounds is not None and y64.size > 0:
+            lo_v, hi_v = float(clip_bounds[0]), float(clip_bounds[1])  # type: ignore[index]
+            y_work = np.clip(y64, lo_v, hi_v)
+        else:
+            y_work = y64
+
+        if m == "none":
+            z64 = y_work.copy()
+        elif m == "asinh":
+            center = float(meta["center"])
+            cof = float(meta["cofactor"])
+            z64 = np.arcsinh((y_work - center) / cof)
+        elif m == "log1p":
+            if y_work.size > 0 and float(y_work.min()) <= -1.0:
+                raise ValueError(
+                    "y_transform='log1p' requires all values > -1.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log1p(y_work)
+        elif m == "log":
+            if y_work.size > 0 and float(y_work.min()) <= 0.0:
+                raise ValueError(
+                    "y_transform='log' requires all values > 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log(y_work)
+        elif m == "log2":
+            if y_work.size > 0 and float(y_work.min()) <= 0.0:
+                raise ValueError(
+                    "y_transform='log2' requires all values > 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log2(y_work)
+        elif m == "shifted_log":
+            shift = float(meta["shift"])
+            floor = max(1e-12, 0.1 * float(meta.get("min_gap", 1.0)))
+            z64 = np.log(np.maximum(y_work - shift, floor))
+        elif m == "sqrt":
+            if y_work.size > 0 and float(y_work.min()) < 0.0:
+                raise ValueError(
+                    "y_transform='sqrt' requires all values >= 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.sqrt(y_work)
+        else:  # rank_normal
+            if y_work.size == 0:
+                z64 = np.empty(0, dtype=np.float64)
+            else:
+                y_knots = np.asarray(meta["y_knots"], dtype=np.float64)
+                z_knots = np.asarray(meta["z_knots"], dtype=np.float64)
+                z64 = np.interp(y_work, y_knots, z_knots)
+        fit_meta = dict(meta)
+    else:
+        m = _normalize_response_transform(method)
+        fit_meta = {"method": m, "clip_quantiles": None, "clip_bounds": None}
+        if clip_quantiles is not None:
+            if len(clip_quantiles) != 2:
+                raise ValueError(
+                    f"clip_quantiles must be a (lo, hi) pair, got {clip_quantiles!r}."
+                )
+            q_lo, q_hi = float(clip_quantiles[0]), float(clip_quantiles[1])
+            if not (0.0 <= q_lo < q_hi <= 1.0):
+                raise ValueError(
+                    f"Expected 0.0 <= clip_quantiles[0] < clip_quantiles[1] <= 1.0, got {clip_quantiles!r}."
+                )
+            fit_meta["clip_quantiles"] = [q_lo, q_hi]
+            if y64.size > 0:
+                lo_v, hi_v = (float(v) for v in np.quantile(y64, [q_lo, q_hi]))
+                fit_meta["clip_bounds"] = [lo_v, hi_v]
+                y_work = np.clip(y64, lo_v, hi_v)
+            else:
+                y_work = y64
+        else:
+            y_work = y64
+
+        if m == "none":
+            z64 = y_work.copy()
+        elif m == "asinh":
+            center = float(np.median(y_work)) if y_work.size > 0 else 0.0
+            if asinh_cofactor is not None:
+                cof = float(asinh_cofactor)
+                if not math.isfinite(cof) or cof <= 0.0:
+                    raise ValueError(f"Expected finite asinh_cofactor > 0, got {asinh_cofactor!r}.")
+            else:
+                cof = _fallback_scale(y_work, center) if y_work.size > 0 else 1.0
+            fit_meta["center"] = center
+            fit_meta["cofactor"] = cof
+            z64 = np.arcsinh((y_work - center) / cof)
+        elif m == "log1p":
+            if y_work.size > 0 and float(y_work.min()) <= -1.0:
+                raise ValueError(
+                    "y_transform='log1p' requires all values > -1.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log1p(y_work)
+        elif m == "log":
+            if y_work.size > 0 and float(y_work.min()) <= 0.0:
+                raise ValueError(
+                    "y_transform='log' requires all values > 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log(y_work)
+        elif m == "log2":
+            if y_work.size > 0 and float(y_work.min()) <= 0.0:
+                raise ValueError(
+                    "y_transform='log2' requires all values > 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.log2(y_work)
+        elif m == "shifted_log":
+            if y_work.size > 0:
+                med = float(np.median(y_work))
+                gap = _fallback_scale(y_work, med)
+                shift = float(y_work.min()) - gap
+                z64 = np.log(y_work - shift)
+            else:
+                gap = 1.0
+                shift = -1.0
+                z64 = np.empty(0, dtype=np.float64)
+            fit_meta["shift"] = shift
+            fit_meta["min_gap"] = gap
+        elif m == "sqrt":
+            if y_work.size > 0 and float(y_work.min()) < 0.0:
+                raise ValueError(
+                    "y_transform='sqrt' requires all values >= 0.0; use 'asinh' or 'shifted_log'."
+                )
+            z64 = np.sqrt(y_work)
+        else:  # rank_normal
+            from scipy.special import ndtri
+            from scipy.stats import rankdata
+
+            n = int(y_work.size)
+            if n == 0:
+                z64 = np.empty(0, dtype=np.float64)
+                y_knots_list: list[float] = []
+                z_knots_list: list[float] = []
+            elif n == 1:
+                z64 = np.zeros(1, dtype=np.float64)
+                y_knots_list = [float(y_work[0])]
+                z_knots_list = [0.0]
+            else:
+                ranks = rankdata(y_work, method="average")
+                z64 = ndtri((ranks - 0.375) / (float(n) + 0.25))
+                uniq_y, first_idx = np.unique(y_work, return_index=True)
+                uniq_z = z64[first_idx]
+                if uniq_y.size > 2048:
+                    sel = np.unique(np.linspace(0, uniq_y.size - 1, 2048, dtype=np.int64))
+                    uniq_y = uniq_y[sel]
+                    uniq_z = uniq_z[sel]
+                y_knots_list = [float(v) for v in uniq_y.tolist()]
+                z_knots_list = [float(v) for v in uniq_z.tolist()]
+            fit_meta["y_knots"] = y_knots_list
+            fit_meta["z_knots"] = z_knots_list
+
+    if is_torch:
+        out: np.ndarray | torch.Tensor = torch.as_tensor(
+            z64.reshape(orig_shape), dtype=out_tdtype, device=dev
+        )
+    else:
+        out = z64.reshape(orig_shape).astype(out_ndtype, copy=False)
+    return (out, fit_meta) if return_meta else out
+
+
+def inverse_transform_response(
+    z: np.ndarray | torch.Tensor | Sequence[float],
+    meta: dict[str, object] | None,
+) -> np.ndarray | torch.Tensor:
+    """Invert a transformation recorded by :func:`transform_response`."""
+    if meta is None or _normalize_response_transform(str(meta.get("method", "none"))) == "none":
+        return z if isinstance(z, (torch.Tensor, np.ndarray)) else np.asarray(z)
+    m = _normalize_response_transform(str(meta.get("method", "none")))
+    is_torch = isinstance(z, torch.Tensor)
+    if is_torch:
+        dev = z.device
+        out_tdtype = torch.float64 if z.dtype == torch.float64 else torch.float32
+        orig_shape = z.shape
+        z64 = z.detach().cpu().to(torch.float64).numpy().reshape(-1)
+    else:
+        arr = np.asarray(z)
+        out_ndtype = np.float32 if arr.dtype == np.float32 else np.float64
+        orig_shape = arr.shape
+        z64 = arr.astype(np.float64, copy=False).reshape(-1)
+
+    if m == "asinh":
+        y64 = float(meta["center"]) + float(meta["cofactor"]) * np.sinh(np.clip(z64, -50.0, 50.0))
+    elif m == "log1p":
+        y64 = np.expm1(np.clip(z64, -50.0, 50.0))
+    elif m == "log":
+        y64 = np.exp(np.clip(z64, -50.0, 50.0))
+    elif m == "log2":
+        y64 = np.exp2(np.clip(z64, -70.0, 70.0))
+    elif m == "shifted_log":
+        y64 = float(meta["shift"]) + np.exp(np.clip(z64, -50.0, 50.0))
+    elif m == "sqrt":
+        y64 = np.square(np.maximum(z64, 0.0))
+    else:  # rank_normal
+        z_knots = np.asarray(meta.get("z_knots", []), dtype=np.float64)
+        y_knots = np.asarray(meta.get("y_knots", []), dtype=np.float64)
+        if z_knots.size == 0:
+            y64 = z64.copy()
+        else:
+            y64 = np.interp(z64, z_knots, y_knots)
+
+    if is_torch:
+        return torch.as_tensor(y64.reshape(orig_shape), dtype=out_tdtype, device=dev)
+    return y64.reshape(orig_shape).astype(out_ndtype, copy=False)
+
+
+def _prepare_response_fit(
+    y: np.ndarray | torch.Tensor | Sequence[float],
+    y_transform: str | None = "none",
+    y_clip_quantiles: tuple[float, float] | None = None,
+    asinh_cofactor: float | None = None,
+) -> tuple[np.ndarray | torch.Tensor | Sequence[float], str, dict[str, object] | None]:
+    """Validate transform args; return ``y`` untouched when no transform or clip is requested."""
+    m_name = _normalize_response_transform(y_transform)
+    if m_name == "none" and y_clip_quantiles is None:
+        return y, m_name, None
+    y_raw = (
+        y.detach().cpu().to(torch.float64).numpy().reshape(-1)
+        if isinstance(y, torch.Tensor)
+        else np.asarray(y, dtype=np.float64).reshape(-1)
+    )
+    y_tr, meta = transform_response(
+        y_raw,
+        method=m_name,
+        clip_quantiles=y_clip_quantiles,
+        asinh_cofactor=asinh_cofactor,
+        return_meta=True,
+    )
+    return y_tr, m_name, meta
+
+
 BASIS_MODES = ("gkm", "left_anchored", "full_span")
 
 
@@ -464,6 +759,7 @@ class PrimalGkmModel:
         self.w: torch.Tensor | None = None
         self.v: torch.Tensor | None = None
         self.bias: float = 0.0
+        self.y_transform_meta: dict[str, object] | None = None
 
     def _to_agct_tensor(self, seqs: str | Sequence[str] | np.ndarray | torch.Tensor) -> torch.Tensor:
         if isinstance(seqs, (torch.Tensor, np.ndarray)):
@@ -493,7 +789,10 @@ class PrimalGkmModel:
         left_flank: str | np.ndarray | torch.Tensor | None = None,
         right_flank: str | np.ndarray | torch.Tensor | None = None,
         sample_weight: np.ndarray | torch.Tensor | None = None,
-    ) -> dict[str, float]:
+        y_transform: str | None = "none",
+        y_clip_quantiles: tuple[float, float] | None = None,
+        asinh_cofactor: float | None = None,
+    ) -> dict[str, float | str]:
         """Solve exact primal gkm Ridge regression via matrix-free Conjugate Gradient."""
         seqs_t = self._to_agct_tensor(seqs)
         lf = self._to_flank(left_flank)
@@ -503,9 +802,13 @@ class PrimalGkmModel:
         n_lmers = 1 << (2 * self.l)
         chunk = 65536
 
-        y_t = torch.as_tensor(y, dtype=self.dtype, device=self.device).reshape(-1)
+        y_use, m_name, tr_meta = _prepare_response_fit(
+            y, y_transform=y_transform, y_clip_quantiles=y_clip_quantiles, asinh_cofactor=asinh_cofactor
+        )
+        y_t = torch.as_tensor(y_use, dtype=self.dtype, device=self.device).reshape(-1)
         if y_t.shape[0] != n_seq:
             raise ValueError(f"len(y)={y_t.shape[0]} != N={n_seq}.")
+        self.y_transform_meta = tr_meta
 
         if sample_weight is not None:
             sw = torch.as_tensor(sample_weight, dtype=self.dtype, device=self.device).reshape(-1)
@@ -615,7 +918,7 @@ class PrimalGkmModel:
             pred_mean = float(raw_preds.mean().item())
         self.v = v_raw.to(torch.float32).detach()
         self.bias = float(y_mean.item()) - pred_mean
-        return {"iters": iters, "rel_resid": rel_resid}
+        return {"iters": iters, "rel_resid": rel_resid, "y_transform": m_name}
 
     def fit_logistic(
         self,
@@ -679,8 +982,9 @@ class PrimalGkmModel:
         seqs: Sequence[str] | np.ndarray | torch.Tensor,
         left_flank: str | np.ndarray | torch.Tensor | None = None,
         right_flank: str | np.ndarray | torch.Tensor | None = None,
+        inverse_transform: bool = False,
     ) -> torch.Tensor:
-        """Predict S(s) + bias for each sequence."""
+        """Predict S(s) + bias for each sequence (optionally mapped back to raw y units)."""
         if self.v is None:
             raise RuntimeError("Model has not been fitted yet.")
         seqs_t = self._to_agct_tensor(seqs)
@@ -693,6 +997,10 @@ class PrimalGkmModel:
         for s0 in range(0, n_seq, chunk):
             s1 = min(n_seq, s0 + chunk)
             preds[s0:s1] = self.v[lmers[s0:s1].long()].sum(dim=1) + self.bias
+        if inverse_transform and self.y_transform_meta is not None:
+            return inverse_transform_response(preds, self.y_transform_meta).to(
+                device=self.device, dtype=torch.float32
+            )
         return preds
 
     @torch.no_grad()
@@ -791,6 +1099,7 @@ class PrimalGkmModel:
                 "w": self.w.detach().cpu(),
                 "v": self.v.detach().cpu(),
                 "bias": float(self.bias),
+                "y_transform_meta": self.y_transform_meta,
             },
             out_path,
         )
@@ -809,6 +1118,7 @@ class PrimalGkmModel:
         model.w = ck["w"].to(device=model.device, dtype=model.dtype)
         model.v = ck["v"].to(device=model.device, dtype=torch.float32)
         model.bias = float(ck["bias"])
+        model.y_transform_meta = ck.get("y_transform_meta")
         return model
 
 

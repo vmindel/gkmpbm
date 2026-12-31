@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.2.2
+
+Adds optional pre-fit response transformation and outlier-clipping knobs, focused-design hairpin-stem
+filtering and deduplication, uniqueness/pattern auditing, and stricter chip-design input guards.
+Default arguments remain unchanged (`y_transform="none"`, `stem_len=None`, `unique=False`), so
+existing fits and `0.1.0`–`0.2.1` checkpoints reproduce identically.
+
+### Added
+
+* **Pre-fit response transformations and quantile clipping.** Exported `RESPONSE_TRANSFORMS`
+  (`"none"`, `"asinh"`, `"log1p"`, `"log"`, `"log2"`, `"shifted_log"`, `"sqrt"`, `"rank_normal"`),
+  `transform_response`, and `inverse_transform_response`. Added `y_transform`, `y_clip_quantiles`,
+  and `asinh_cofactor` to `OccupancyGkmModel.fit`, `QaryPrimalGkmModel.fit_ridge`,
+  `PrimalGkmModel.fit_ridge`, and `BiophysicalPwmBaseline.fit`, plus `predict(..., inverse_transform=False)`.
+  Metadata (`y_transform_meta`, plain Python types only) is persisted in `.save()` / `.load()`
+  checkpoints under `weights_only=True`. Added `--y-transform`, `--y-clip-quantiles`, and
+  `--asinh-cofactor` to `gkmpbm fit` (writing `y_transformed` and `pred_raw` columns to
+  `--out-preds` when a transform or clip is active). On real Afek arrays (80/20 split, A40 GPU),
+  `y_transform="shifted_log"` / `"asinh"` boosted probe-level Spearman from `0.291 → 0.499–0.508`
+  on ETS1 `Ex-uPBM` (`GSM9039581`) and `0.158 → 0.229–0.237` on ETS1 `Mod-uPBM` (`GSM9039575`),
+  while `y_clip_quantiles=(0.0, 0.999)` alone lifted ETS1 `Mod-uPBM` `6`-mer Pearson from
+  `0.543 → 0.644`.
+* **Focused-design stem filtering and deduplication.** Added optional `stem_len`, `min_loop`,
+  `unique`, and `max_resample_rounds` to `design_focused_pbm_probes` (and `--stem-len`, `--min-loop`,
+  `--unique` to `gkmpbm design-focused`). Uses calibrated batch rejection sampling (keeping the exact
+  `0.2.1` single-draw path when `stem_len=None` and `unique=False`) and fails fast if fixed flanks
+  alone already form a stem `>= stem_len`.
+* **Uniqueness and forbidden-pattern auditing.** `audit_pbm_probes` now always reports
+  `n_unique_probes`, `unique_probe_frac`, `duplicate_probe_rate`, and `n_unique_var_ds` (canonical
+  double-stranded variable-region uniqueness), and accepts optional `forbidden_patterns`
+  (`--forbid-pattern` in `gkmpbm audit`) reporting `forbidden_pattern_violation_rate`.
+* **Cycle sizing helper and truncation metadata.** Added `universal_probes_per_cycle(q, order, var_len)`
+  and `require_full_cycle: bool = False` (`--require-full-cycle` in `gkmpbm design-universal`).
+  Constrained-design reports and CLI JSON now include `cycle_probes_1x` and
+  `truncated_below_1x_cycle`.
+
+### Fixed
+
+* **Disabling hazard checks and input validation.** `max_homopolymer=None` and `stem_len=None` now
+  cleanly disable either check in `design_constrained_mod_upbm_probes` and `audit_pbm_probes`
+  (CLI accepts `-1` for `--max-homopolymer` and `0`/`-1` for `--stem-len`), while values `<= 0`
+  raise `ValueError` in Python. Added `var_len >= order`, `order >= 2`, `n_probes > 0` (focused),
+  and flank-alphabet validation (`slice_debruijn_to_probes` and `design_constrained_mod_upbm_probes`)
+  so invalid calls fail cleanly instead of raising `ZeroDivisionError` or broadcast errors.
+
+### Tests
+
+* Added `tests/test_release_022.py` (8 tests; 55 → 63 total).
+
 ## 0.2.1
 
 Follow-up release addressing issues found during the post-0.2.0 re-review.

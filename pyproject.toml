@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gkmpbm"
-version = "0.2.1"
+version = "0.2.2"
 description = "General-alphabet (DNA & modified-base) thermodynamic gapped k-mer modeling and de Bruijn universal/constrained/focused PBM array design"
 readme = "README.md"
 license = "MIT"

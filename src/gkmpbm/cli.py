@@ -9,7 +9,7 @@ from typing import Sequence
 
 import pandas as pd
 
-from .lmer_table import BASIS_MODES, PrimalGkmModel, load_checkpoint
+from .lmer_table import BASIS_MODES, RESPONSE_TRANSFORMS, PrimalGkmModel, load_checkpoint, transform_response
 from .pbm import (
     DNA4_ALPHABET,
     DNA4_COMP,
@@ -23,6 +23,7 @@ from .pbm import (
     design_focused_pbm_probes,
     generate_qary_eulerian_debruijn,
     slice_debruijn_to_probes,
+    universal_probes_per_cycle,
 )
 
 
@@ -65,6 +66,24 @@ def _parse_kmer_sizes(arg: str) -> tuple[int, ...]:
     return tuple(int(x) for x in arg.split(",") if x.strip())
 
 
+def _parse_clip_quantiles(arg: str | None) -> tuple[float, float] | None:
+    if arg is None or not str(arg).strip():
+        return None
+    parts = [x.strip() for x in str(arg).split(",") if x.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"--y-clip-quantiles expects 'LO,HI' (two floats), got {arg!r}.")
+    return (float(parts[0]), float(parts[1]))
+
+
+def _opt_int_none(val: int | None, *, disable_zero: bool = False) -> int | None:
+    if val is None:
+        return None
+    iv = int(val)
+    if iv < 0 or (disable_zero and iv == 0):
+        return None
+    return iv
+
+
 def _read_table(path: str | Path) -> pd.DataFrame:
     p = Path(path)
     name = p.name.lower()
@@ -85,6 +104,9 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
     alpha = args.alphabet.upper()
     comp = _resolve_comp(alpha, args.comp)
     q = len(alpha)
+    max_hp = _opt_int_none(args.max_homopolymer, disable_zero=False)
+    st_len = _opt_int_none(args.stem_len, disable_zero=True)
+    per_cycle = universal_probes_per_cycle(q=q, order=args.order, var_len=args.var_len)
     if args.mode == "eulerian":
         cyc = generate_qary_eulerian_debruijn(q=q, order=args.order, seed=args.seed)
         probes = slice_debruijn_to_probes(
@@ -104,8 +126,8 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
             order=args.order,
             alphabet=alpha,
             comp=comp,
-            max_homopolymer=args.max_homopolymer,
-            stem_len=args.stem_len,
+            max_homopolymer=max_hp,
+            stem_len=st_len,
             min_loop=args.min_loop,
             clamp_5p=args.clamp_5p,
             clamp_3p=args.clamp_3p,
@@ -114,6 +136,7 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
             chem_map=args.chem_map,
             max_repair_iters=args.max_repair_iters,
             primer_3p=args.primer_3p,
+            require_full_cycle=args.require_full_cycle,
         )
 
     _write_probes_csv(probes, args.out, prefix=f"{args.mode}_q{q}_o{args.order}")
@@ -125,12 +148,15 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
         comp=comp,
         var_start=var_start,
         var_end=var_end,
-        max_homopolymer=args.max_homopolymer,
-        stem_len=args.stem_len,
+        max_homopolymer=max_hp,
+        stem_len=st_len,
         min_loop=args.min_loop,
         kmer_sizes=(args.order - 1, args.order),
         chem_map=args.chem_map,
     )
+    if args.mode == "constrained":
+        stats["cycle_probes_1x"] = per_cycle
+        stats["truncated_below_1x_cycle"] = bool(len(probes) < per_cycle)
     print(f"Wrote {len(probes):,} probes to {args.out}")
     print(json.dumps(stats, indent=2))
 
@@ -138,6 +164,8 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
 def _cmd_audit(args: argparse.Namespace) -> None:
     alpha = args.alphabet.upper()
     comp = _resolve_comp(alpha, args.comp)
+    max_hp = _opt_int_none(args.max_homopolymer, disable_zero=False)
+    st_len = _opt_int_none(args.stem_len, disable_zero=True)
     p = Path(args.input)
     if p.suffix.lower() in (".txt", ".fa", ".fasta"):
         lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith(">")]
@@ -155,11 +183,12 @@ def _cmd_audit(args: argparse.Namespace) -> None:
         comp=comp,
         var_start=var_start,
         var_end=var_end,
-        max_homopolymer=args.max_homopolymer,
-        stem_len=args.stem_len,
+        max_homopolymer=max_hp,
+        stem_len=st_len,
         min_loop=args.min_loop,
         kmer_sizes=_parse_kmer_sizes(args.kmer_sizes),
         chem_map=args.chem_map,
+        forbidden_patterns=args.forbid_pattern or (),
     )
     print(json.dumps(stats, indent=2))
 
@@ -174,19 +203,36 @@ def _cmd_fit(args: argparse.Namespace) -> None:
         end_trim = -args.trim_3p if args.trim_3p > 0 else None
         seqs = [s[args.trim_5p : end_trim] for s in seqs]
     y = df[args.y_col].to_numpy(dtype="float32")
+    clip_q = _parse_clip_quantiles(args.y_clip_quantiles)
 
     if args.linear:
         lam = _DEFAULT_LAM_LINEAR if args.lam is None else args.lam
         model = QaryPrimalGkmModel(
             q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, basis_mode=args.basis_mode, device=args.device
         )
-        info = model.fit_ridge(seqs, y, lam=lam)
+        info = model.fit_ridge(
+            seqs,
+            y,
+            lam=lam,
+            y_transform=args.y_transform,
+            y_clip_quantiles=clip_q,
+            asinh_cofactor=args.asinh_cofactor,
+        )
     else:
         lam = _DEFAULT_LAM_OCCUPANCY if args.lam is None else args.lam
         model = OccupancyGkmModel(
             q=q, l=args.l, k=args.k, alphabet=alpha, comp=comp, basis_mode=args.basis_mode, device=args.device
         )
-        info = model.fit(seqs, y, lam=lam, n_steps=args.steps, standardize_y=not args.no_standardize_y)
+        info = model.fit(
+            seqs,
+            y,
+            lam=lam,
+            n_steps=args.steps,
+            standardize_y=not args.no_standardize_y,
+            y_transform=args.y_transform,
+            y_clip_quantiles=clip_q,
+            asinh_cofactor=args.asinh_cofactor,
+        )
 
     print(f"Fit complete ({model.__class__.__name__}, q={q}, l={args.l}, k={args.k}): {json.dumps(info)}")
     if args.save_model:
@@ -196,7 +242,15 @@ def _cmd_fit(args: argparse.Namespace) -> None:
         preds = model.predict(seqs).detach().cpu().numpy()
         out_p = Path(args.out_preds)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame({"seq": seqs, "y": y, "pred": preds}).to_csv(out_p, index=False)
+        if model.y_transform_meta is not None:
+            y_tr = transform_response(y, meta=model.y_transform_meta)
+            pred_raw = model.predict(seqs, inverse_transform=True).detach().cpu().numpy()
+            out_df = pd.DataFrame(
+                {"seq": seqs, "y": y, "y_transformed": y_tr, "pred": preds, "pred_raw": pred_raw}
+            )
+        else:
+            out_df = pd.DataFrame({"seq": seqs, "y": y, "pred": preds})
+        out_df.to_csv(out_p, index=False)
         print(f"Wrote predictions to {out_p}")
     if args.top_lmers > 0:
         print(f"\nTop {args.top_lmers} l-mers:")
@@ -230,6 +284,7 @@ def _cmd_design_focused(args: argparse.Namespace) -> None:
     else:
         target_gc = float(args.gc)               # an explicit value on a non-DNA alphabet is an error
 
+    st_len = _opt_int_none(args.stem_len, disable_zero=True)
     probes, cal = design_focused_pbm_probes(
         model,
         n_probes=args.n_probes,
@@ -247,6 +302,9 @@ def _cmd_design_focused(args: argparse.Namespace) -> None:
         device=args.device,
         hazard_identity=args.hazard_identity,
         chem_map=args.chem_map,
+        stem_len=st_len,
+        min_loop=args.min_loop,
+        unique=args.unique,
     )
     _write_probes_csv(probes, args.out, prefix="focused")
     print(f"Wrote {len(probes):,} focused probes to {args.out}")
@@ -267,8 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_du.add_argument("--order", type=int, default=7)
     p_du.add_argument("--var-len", type=int, default=25)
     p_du.add_argument("--n-probes", type=int, default=47061)
-    p_du.add_argument("--max-homopolymer", type=int, default=3)
-    p_du.add_argument("--stem-len", type=int, default=6)
+    p_du.add_argument("--max-homopolymer", type=int, default=3, help="Max allowed homopolymer run (-1 to disable).")
+    p_du.add_argument("--stem-len", type=int, default=6, help="Min internal RC stem length to repair (0/-1 to disable).")
     p_du.add_argument("--min-loop", type=int, default=3)
     p_du.add_argument("--clamp-5p", default="GCG")
     p_du.add_argument("--clamp-3p", default="GCG")
@@ -282,19 +340,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=12,
         help="Substitution attempts per violating probe in constrained mode (raise it for --hazard-identity chemical).",
     )
+    p_du.add_argument(
+        "--require-full-cycle",
+        action="store_true",
+        help="In constrained mode, error if --n-probes is smaller than one complete Eulerian cycle.",
+    )
     p_du.add_argument("--out", required=True)
     p_du.set_defaults(func=_cmd_design_universal)
 
-    p_au = sub.add_parser("audit", help="Audit k-mer coverage, homopolymers, and internal stems.")
+    p_au = sub.add_parser("audit", help="Audit k-mer coverage, uniqueness, homopolymers, and internal stems.")
     p_au.add_argument("--input", required=True)
     p_au.add_argument("--seq-col", default="seq")
     p_au.add_argument("--alphabet", default=MOD_5MC_ALPHABET)
     p_au.add_argument("--comp", default=None)
     p_au.add_argument("--var-start", type=int, default=None)
     p_au.add_argument("--var-end", type=int, default=None)
-    p_au.add_argument("--max-homopolymer", type=int, default=3)
-    p_au.add_argument("--stem-len", type=int, default=6)
+    p_au.add_argument("--max-homopolymer", type=int, default=3, help="Max allowed homopolymer run (-1 to disable).")
+    p_au.add_argument("--stem-len", type=int, default=6, help="Min internal RC stem length to check (0/-1 to disable).")
     p_au.add_argument("--min-loop", type=int, default=3)
+    p_au.add_argument("--forbid-pattern", action="append", default=[], help="Optional literal forbidden motif (+ RC) to check.")
     p_au.add_argument("--kmer-sizes", default="6,7", help="Comma-separated k values for the coverage statistics.")
     p_au.add_argument("--chem-map", default=None, help="One chemical base per alphabet symbol, e.g. ACCGGT for ACMWGT (the default for that alphabet: M is a cytosine, W is a guanine). The audit always reports both symbol-level and chemical-level hazard rates.")
     p_au.set_defaults(func=_cmd_audit)
@@ -334,6 +398,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-standardize-y",
         action="store_true",
         help="Occupancy model only: fit y in its raw units instead of standardising it first (legacy behaviour).",
+    )
+    p_ft.add_argument(
+        "--y-transform",
+        choices=RESPONSE_TRANSFORMS,
+        default="none",
+        help="Optional pre-fit response transformation (e.g. asinh, shifted_log, log1p, rank_normal).",
+    )
+    p_ft.add_argument(
+        "--y-clip-quantiles",
+        default=None,
+        help="Optional 'LO,HI' quantile pair to winsorize y before transforming (e.g. '0.0,0.999').",
+    )
+    p_ft.add_argument(
+        "--asinh-cofactor",
+        type=float,
+        default=None,
+        help="Optional positive cofactor for --y-transform asinh (defaults to robust MAD dispersion).",
     )
     p_ft.add_argument("--device", default=None)
     p_ft.add_argument("--save-model", default=None)
@@ -375,6 +456,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_df.add_argument("--device", default=None)
     p_df.add_argument("--hazard-identity", choices=HAZARD_IDENTITIES, default="symbol", help="Judge homopolymer/stem hazards on alphabet symbols ('symbol', default) or on the chemical bases of the synthesised strand ('chemical'; see --chem-map).")
     p_df.add_argument("--chem-map", default=None, help="One chemical base per alphabet symbol, e.g. ACCGGT for ACMWGT (the default for that alphabet: M is a cytosine, W is a guanine).")
+    p_df.add_argument("--stem-len", type=int, default=None, help="Optional min internal RC stem length (e.g. 6) to filter out via batch rejection sampling (0/-1 disables).")
+    p_df.add_argument("--min-loop", type=int, default=3, help="Minimum loop length when --stem-len is set.")
+    p_df.add_argument("--unique", action="store_true", help="Deduplicate exact probes during sampling.")
     p_df.add_argument("--out", required=True)
     p_df.set_defaults(func=_cmd_design_focused)
 
