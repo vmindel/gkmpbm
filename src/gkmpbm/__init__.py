@@ -41,7 +41,7 @@ from .pbm import (
     slice_debruijn_to_probes,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "BASIS_MODES",

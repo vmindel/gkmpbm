@@ -113,9 +113,8 @@ def _cmd_design_universal(args: argparse.Namespace) -> None:
             hazard_identity=args.hazard_identity,
             chem_map=args.chem_map,
             max_repair_iters=args.max_repair_iters,
+            primer_3p=args.primer_3p,
         )
-        if args.primer_3p:
-            probes = [f"{s}{args.primer_3p}" for s in probes]
 
     _write_probes_csv(probes, args.out, prefix=f"{args.mode}_q{q}_o{args.order}")
     var_start = len(args.clamp_5p)

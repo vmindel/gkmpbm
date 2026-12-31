@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import weakref
 from pathlib import Path
 from typing import Sequence
 
@@ -129,19 +130,21 @@ def build_gapped_kmer_masks(
 _ADJOINT_TRITON_MAX_WORK = 1 << 28
 _FORWARD_TRITON_MAX_WORK = 1 << 31
 
-# kept_shifts tensor identity -> (tensor kept alive so its id is never reused, l, projector)
-_SHIFT_PROJECTORS: dict[int, tuple[torch.Tensor, int, SubsetSumProjector]] = {}
+# kept_shifts tensor identity -> (weakref so tensors can be freed, l, projector)
+_SHIFT_PROJECTORS: dict[int, tuple[weakref.ref[torch.Tensor], int, SubsetSumProjector]] = {}
 
 
 def _projector_for_shifts(kept_shifts: torch.Tensor, l: int) -> SubsetSumProjector:
     """Return the cached pure-torch projector matching a ``kept_shifts`` tensor of the 2-bit DNA path."""
-    hit = _SHIFT_PROJECTORS.get(id(kept_shifts))
-    if hit is not None and hit[0] is kept_shifts and hit[1] == l:
+    key = id(kept_shifts)
+    hit = _SHIFT_PROJECTORS.get(key)
+    if hit is not None and hit[0]() is kept_shifts and hit[1] == l:
         return hit[2]
     shifts = kept_shifts.detach().cpu().numpy()
     kept_list = [tuple(int(l - 1 - (sh // 2)) for sh in row) for row in shifts]
     proj = get_projector(4, l, kept_list)
-    _SHIFT_PROJECTORS[id(kept_shifts)] = (kept_shifts, int(l), proj)
+    ref = weakref.ref(kept_shifts, lambda _r, k=key: _SHIFT_PROJECTORS.pop(k, None))
+    _SHIFT_PROJECTORS[key] = (ref, int(l), proj)
     return proj
 
 
@@ -400,6 +403,38 @@ def _pack_lmers_for_sequences(
     return pack_lmers_rolling(full, q=4, l=l)
 
 
+def _acgt_digits_to_agct(
+    seqs: np.ndarray | torch.Tensor,
+    device: torch.device | str | None,
+    *,
+    expect_1d: bool = False,
+) -> torch.Tensor:
+    """Validate ACGT digit codes (0,1,2,3 = A,C,G,T) and convert to internal 2-bit AGCT codes."""
+    if isinstance(seqs, torch.Tensor):
+        s_t = seqs.to(device=device or seqs.device)
+    else:
+        arr = np.asarray(seqs)
+        if arr.dtype.kind not in "iu":
+            raise TypeError(f"Integer digit codes expected, got a NumPy array of dtype {arr.dtype}.")
+        if arr.dtype.kind == "u" and arr.dtype.itemsize > 1:
+            arr = arr.astype(np.int64)
+        s_t = torch.as_tensor(np.ascontiguousarray(arr), device=device or "cpu")
+    if s_t.dtype == torch.bool or s_t.is_floating_point() or torch.is_complex(s_t):
+        raise TypeError(f"Integer digit codes expected, got a tensor of dtype {s_t.dtype}.")
+    if expect_1d:
+        if s_t.ndim != 1:
+            raise ValueError(f"Expected 1D flank digit codes, got shape {tuple(s_t.shape)}.")
+    else:
+        if s_t.ndim == 1:
+            s_t = s_t.unsqueeze(0)
+        if s_t.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D sequence digit codes, got shape {tuple(s_t.shape)}.")
+    if s_t.numel() > 0 and (int(s_t.min()) < 0 or int(s_t.max()) >= 4):
+        raise ValueError("Integer sequence codes must lie in [0, 4) (code i = 'ACGT'[i]).")
+    d = s_t.to(dtype=torch.long)
+    return torch.where((d == 1) | (d == 2), 3 - d, d)
+
+
 class PrimalGkmModel:
     """Primal gapped k-mer linear/logistic model collapsed to an exact 4^l lookup table v."""
 
@@ -430,31 +465,33 @@ class PrimalGkmModel:
         self.v: torch.Tensor | None = None
         self.bias: float = 0.0
 
-    def _to_agct_tensor(self, seqs: str | Sequence[str] | torch.Tensor) -> torch.Tensor:
-        if isinstance(seqs, torch.Tensor):
-            return seqs.to(device=self.device, dtype=torch.long)
+    def _to_agct_tensor(self, seqs: str | Sequence[str] | np.ndarray | torch.Tensor) -> torch.Tensor:
+        if isinstance(seqs, (torch.Tensor, np.ndarray)):
+            return _acgt_digits_to_agct(seqs, self.device)
         if isinstance(seqs, str):
             return torch.as_tensor(encode_seq(seqs), dtype=torch.long, device=self.device).unsqueeze(0)
         return encode_seqs(seqs, device=self.device, dtype=torch.long)
 
-    def _to_flank(self, flank: str | torch.Tensor | None) -> torch.Tensor | None:
+    def _to_flank(self, flank: str | np.ndarray | torch.Tensor | None) -> torch.Tensor | None:
         if flank is None:
             return None
         if isinstance(flank, str):
             if len(flank) == 0:
                 return None
             return torch.as_tensor(encode_seq(flank), dtype=torch.long, device=self.device)
-        return flank.to(device=self.device, dtype=torch.long)
+        if isinstance(flank, torch.Tensor):
+            return None if flank.numel() == 0 else _acgt_digits_to_agct(flank, self.device, expect_1d=True)
+        return None if flank.size == 0 else _acgt_digits_to_agct(flank, self.device, expect_1d=True)
 
     def fit_ridge(
         self,
-        seqs: Sequence[str] | torch.Tensor,
+        seqs: Sequence[str] | np.ndarray | torch.Tensor,
         y: np.ndarray | torch.Tensor,
         lam: float = 1e4,
         max_iter: int = 150,
         tol: float = 1e-6,
-        left_flank: str | torch.Tensor | None = None,
-        right_flank: str | torch.Tensor | None = None,
+        left_flank: str | np.ndarray | torch.Tensor | None = None,
+        right_flank: str | np.ndarray | torch.Tensor | None = None,
         sample_weight: np.ndarray | torch.Tensor | None = None,
     ) -> dict[str, float]:
         """Solve exact primal gkm Ridge regression via matrix-free Conjugate Gradient."""
@@ -582,13 +619,13 @@ class PrimalGkmModel:
 
     def fit_logistic(
         self,
-        seqs: Sequence[str] | torch.Tensor,
+        seqs: Sequence[str] | np.ndarray | torch.Tensor,
         y_bin: np.ndarray | torch.Tensor,
         lam: float = 1e2,
         max_iter: int = 80,
         lr: float = 1.0,
-        left_flank: str | torch.Tensor | None = None,
-        right_flank: str | torch.Tensor | None = None,
+        left_flank: str | np.ndarray | torch.Tensor | None = None,
+        right_flank: str | np.ndarray | torch.Tensor | None = None,
     ) -> dict[str, float]:
         """Fit binary logistic primal gkm classifier via L-BFGS."""
         seqs_t = self._to_agct_tensor(seqs)
@@ -596,6 +633,8 @@ class PrimalGkmModel:
         rf = self._to_flank(right_flank)
         lmers = _pack_lmers_for_sequences(seqs_t, self.l, lf, rf)
         y_t = torch.as_tensor(y_bin, dtype=self.dtype, device=self.device).reshape(-1)
+        if y_t.shape[0] != lmers.shape[0]:
+            raise ValueError(f"len(y_bin)={y_t.shape[0]} != N={lmers.shape[0]}.")
         n_kmers = 1 << (2 * self.k)
 
         w_param = nn.Parameter(
@@ -637,9 +676,9 @@ class PrimalGkmModel:
     @torch.no_grad()
     def predict(
         self,
-        seqs: Sequence[str] | torch.Tensor,
-        left_flank: str | torch.Tensor | None = None,
-        right_flank: str | torch.Tensor | None = None,
+        seqs: Sequence[str] | np.ndarray | torch.Tensor,
+        left_flank: str | np.ndarray | torch.Tensor | None = None,
+        right_flank: str | np.ndarray | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict S(s) + bias for each sequence."""
         if self.v is None:
@@ -858,7 +897,9 @@ def load_lsgkm_model(
             both = np.concatenate([codes, rc_idx[codes]])
             diff = both[:, None] ^ both[None, :]
             neq = (diff | (diff >> 1)) & sum(1 << (2 * i) for i in range(l))
-            mm = np.vectorize(int.bit_count)(neq)
+            mm = np.zeros_like(neq, dtype=np.int32)
+            for bit in range(l):
+                mm += (neq >> (2 * bit)) & 1
             k_self = float(np.sum(h_np[np.minimum(mm, l)]))
             if k_self > 0.0:
                 scale = 1.0 / math.sqrt(k_self)
@@ -882,18 +923,20 @@ def load_lsgkm_model(
         v = torch.empty((n_lmers,), dtype=torch.float32, device=dev)
         block_u = 256
         grid = (triton.cdiv(n_lmers, block_u),)
-        _lsgkm_eval_kernel[grid](
-            sv_codes_t,
-            sv_w_t,
-            h_t,
-            v,
-            N_LMERS=n_lmers,
-            N_SV=int(sv_codes_t.numel()),
-            MAX_D=min(d, l - k),
-            MASK_LOWBITS=mask_lowbits,
-            BLOCK_U=block_u,
-            BLOCK_SV=64,
-        )
+        # Triton launches on torch's *current* CUDA device, not on the tensors' device.
+        with torch.cuda.device(dev):
+            _lsgkm_eval_kernel[grid](
+                sv_codes_t,
+                sv_w_t,
+                h_t,
+                v,
+                N_LMERS=n_lmers,
+                N_SV=int(sv_codes_t.numel()),
+                MAX_D=min(d, l - k),
+                MASK_LOWBITS=mask_lowbits,
+                BLOCK_U=block_u,
+                BLOCK_SV=64,
+            )
     else:
         u_all = torch.arange(n_lmers, dtype=torch.int32, device=dev)
         v = torch.zeros((n_lmers,), dtype=torch.float32, device=dev)
@@ -993,8 +1036,8 @@ class AdditiveLmerOracle(nn.Module):
         v: torch.Tensor | np.ndarray,
         bias: float = 0.0,
         l: int = 11,
-        left_flank: str | torch.Tensor | None = None,
-        right_flank: str | torch.Tensor | None = None,
+        left_flank: str | np.ndarray | torch.Tensor | None = None,
+        right_flank: str | np.ndarray | torch.Tensor | None = None,
     ):
         super().__init__()
         v_t = torch.as_tensor(v, dtype=torch.float32).clone()
@@ -1014,14 +1057,19 @@ class AdditiveLmerOracle(nn.Module):
         self.register_buffer("right_flank", rf)
 
     @staticmethod
-    def _encode_flank(flank: str | torch.Tensor | None) -> torch.Tensor:
+    def _encode_flank(flank: str | np.ndarray | torch.Tensor | None) -> torch.Tensor:
         if flank is None:
             return torch.empty((0,), dtype=torch.long)
         if isinstance(flank, str):
             if len(flank) == 0:
                 return torch.empty((0,), dtype=torch.long)
             return torch.as_tensor(encode_seq(flank), dtype=torch.long)
-        return flank.detach().to(dtype=torch.long).clone()
+        if isinstance(flank, torch.Tensor):
+            if flank.numel() == 0:
+                return torch.empty((0,), dtype=torch.long)
+        elif flank.size == 0:
+            return torch.empty((0,), dtype=torch.long)
+        return _acgt_digits_to_agct(flank, "cpu", expect_1d=True).clone()
 
     def forward(self, x_acgt: torch.Tensor) -> torch.Tensor:
         return _AdditiveLmerFn.apply(

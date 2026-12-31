@@ -41,6 +41,7 @@ from .design import (
     build_forbidden_lmer_bitset,
     calibrate_boltzmann_tilt,
     flat_debruijn_boltzmann_sample,
+    pack_forbidden_mask,
     sharpen_lmer_table,
 )
 from .encoding import (
@@ -164,10 +165,12 @@ def _as_digit_tensor(
         s_t = torch.as_tensor(np.ascontiguousarray(arr), device=device or "cpu")
     else:
         return torch.as_tensor(encode_qary_seqs(seqs, alphabet=alphabet), device=device or "cpu")
-    if s_t.dtype == torch.bool or s_t.is_floating_point():
+    if s_t.dtype == torch.bool or s_t.is_floating_point() or torch.is_complex(s_t):
         raise TypeError(f"Integer digit codes expected, got a tensor of dtype {s_t.dtype}.")
     if s_t.ndim == 1:
         s_t = s_t.unsqueeze(0)
+    if s_t.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D sequence array/tensor, got shape {tuple(s_t.shape)}.")
     if s_t.numel() > 0 and (int(s_t.min()) < 0 or int(s_t.max()) >= q):
         raise ValueError(
             f"Integer sequence codes must lie in [0, {q}) (code i = alphabet[i] for alphabet {alphabet!r})."
@@ -226,19 +229,10 @@ def build_qary_gapped_masks(
     return masks
 
 
-# masks list identity -> (list kept alive so its id is never reused, q, l, projector)
-_MASK_PROJECTORS: dict[int, tuple[object, int, int, SubsetSumProjector]] = {}
-
-
 def _projector_for_masks(
     masks: Sequence[tuple[tuple[int, ...], tuple[int, ...]]], q: int, l: int
 ) -> SubsetSumProjector:
-    hit = _MASK_PROJECTORS.get(id(masks))
-    if hit is not None and hit[0] is masks and hit[1] == q and hit[2] == l and hit[3].n_masks == len(masks):
-        return hit[3]
-    proj = get_projector(q, l, [kept for kept, _ in masks])
-    _MASK_PROJECTORS[id(masks)] = (masks, int(q), int(l), proj)
-    return proj
+    return get_projector(q, l, [kept for kept, _ in masks])
 
 
 def project_qary_lmer_to_gkm(
@@ -941,7 +935,7 @@ class OccupancyGkmModel:
                 {"params": [c0_param, raw_c1_param], "lr": lr * 0.5, "weight_decay": 0.0, "eps": scale_eps},
             ]
         )
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps, eta_min=lr * 0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(int(n_steps), 1), eta_min=lr * 0.05)
 
         gen = torch.Generator(device=self.device).manual_seed(seed)
         perm = torch.arange(n_seq, device=self.device)
@@ -1230,14 +1224,13 @@ class BiophysicalPwmBaseline:
         self.c0: float = 0.0
         self.c1: float = 1.0
 
-    def _to_onehot(self, seqs: Sequence[str] | np.ndarray) -> torch.Tensor:
-        arr = seqs if isinstance(seqs, np.ndarray) else encode_qary_seqs(seqs, alphabet=self.alphabet)
-        t = torch.as_tensor(arr, dtype=torch.long, device=self.device)
+    def _to_onehot(self, seqs: Sequence[str] | np.ndarray | torch.Tensor) -> torch.Tensor:
+        t = _as_digit_tensor(seqs, q=self.q, alphabet=self.alphabet, device=self.device).long()
         return F.one_hot(t, num_classes=self.q).permute(0, 2, 1).to(torch.float32).contiguous()
 
     def fit(
         self,
-        seqs: Sequence[str] | np.ndarray,
+        seqs: Sequence[str] | np.ndarray | torch.Tensor,
         y: np.ndarray | torch.Tensor,
         lr: float = 0.05,
         n_steps: int = 450,
@@ -1249,11 +1242,21 @@ class BiophysicalPwmBaseline:
         """Fit by AdamW with restarts; the best restart is the one with the lowest error on a fixed
         random calibration subsample. ``standardize_y`` works as in :meth:`OccupancyGkmModel.fit`."""
         t0 = time.perf_counter()
-        arr = seqs if isinstance(seqs, np.ndarray) else encode_qary_seqs(seqs, alphabet=self.alphabet)
+        if n_restarts < 1:
+            raise ValueError(f"Expected n_restarts >= 1, got {n_restarts}.")
+        arr = (
+            _as_digit_tensor(seqs, q=self.q, alphabet=self.alphabet, device="cpu")
+            .numpy()
+            .astype(np.uint8, copy=False)
+        )
         n_seq, seq_len = arr.shape
+        if seq_len < self.motif_len:
+            raise ValueError(f"Sequence length {seq_len} < motif_len={self.motif_len}.")
         n_win = seq_len - self.motif_len + 1
         y_center, y_scale = _y_center_scale(y, standardize_y)
         y_t = torch.as_tensor(y, device=self.device).reshape(-1).to(torch.float64)
+        if y_t.shape[0] != n_seq:
+            raise ValueError(f"y length {y_t.shape[0]} != n_seq {n_seq}.")
         y_t = ((y_t - y_center) / y_scale).to(torch.float32)
         x_idx_all = torch.as_tensor(arr, dtype=torch.long, device=self.device)
         bs = n_seq if (batch_size is None and n_seq <= 32768) else min(int(batch_size or 32768), n_seq)
@@ -1350,7 +1353,7 @@ class BiophysicalPwmBaseline:
                 raw_c1_p = nn.Parameter(torch.tensor(raw_c1_init, dtype=torch.float32, device=self.device))
 
             opt = torch.optim.AdamW([pwm_p, mu_f, mu_r, c0_p, raw_c1_p], lr=lr, weight_decay=0.0)
-            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_steps, eta_min=lr * 0.05)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(int(n_steps), 1), eta_min=lr * 0.05)
 
             perm = torch.arange(n_seq, device=self.device)
             cursor = n_seq
@@ -1422,11 +1425,17 @@ class BiophysicalPwmBaseline:
         }
 
     @torch.no_grad()
-    def predict(self, seqs: Sequence[str] | np.ndarray, use_pos_weights: bool = True) -> torch.Tensor:
+    def predict(
+        self,
+        seqs: Sequence[str] | np.ndarray | torch.Tensor,
+        use_pos_weights: bool = True,
+    ) -> torch.Tensor:
         if self.pwm is None or self.mu_fwd is None or self.mu_rev is None:
             raise RuntimeError("BiophysicalPwmBaseline has not been fitted yet.")
-        arr = seqs if isinstance(seqs, np.ndarray) else encode_qary_seqs(seqs, alphabet=self.alphabet)
-        n_seq, seq_len = arr.shape
+        s_t = _as_digit_tensor(seqs, q=self.q, alphabet=self.alphabet, device=self.device).long()
+        n_seq, seq_len = s_t.shape
+        if seq_len < self.motif_len:
+            raise ValueError(f"Sequence length {seq_len} < motif_len={self.motif_len}.")
         n_win = seq_len - self.motif_len + 1
         w_fwd = self.pwm.T.unsqueeze(0)
         w_rev = self.pwm.flip(0)[:, self.comp_t].T.unsqueeze(0)
@@ -1445,10 +1454,7 @@ class BiophysicalPwmBaseline:
         chunk = 32768
         for i0 in range(0, n_seq, chunk):
             i1 = min(n_seq, i0 + chunk)
-            xb = F.one_hot(
-                torch.as_tensor(arr[i0:i1], dtype=torch.long, device=self.device),
-                num_classes=self.q,
-            ).permute(0, 2, 1).to(torch.float32)
+            xb = F.one_hot(s_t[i0:i1], num_classes=self.q).permute(0, 2, 1).to(torch.float32)
             s_f = F.conv1d(xb, w_fwd).squeeze(1)
             s_r = F.conv1d(xb, w_rev).squeeze(1)
             occ = torch.sigmoid(s_f + mf.unsqueeze(0)) + torch.sigmoid(s_r + mr.unsqueeze(0))
@@ -1634,7 +1640,10 @@ class ChemIdentity:
             missing = [c for c in alpha_u if c not in chem_map and c.lower() not in chem_map]
             if missing:
                 raise ValueError(f"chem_map is missing symbols {missing} of alphabet {alpha_u!r}.")
-            chem_str = "".join(str(chem_map.get(c, chem_map.get(c.lower()))).upper() for c in alpha_u)
+            mapped = [str(chem_map.get(c, chem_map.get(c.lower()))).upper() for c in alpha_u]
+            if any(len(v) != 1 for v in mapped):
+                raise ValueError(f"chem_map values must be single chemical-base characters, got {chem_map!r}.")
+            chem_str = "".join(mapped)
         else:
             chem_str = str(chem_map).upper()
         if len(chem_str) != q:
@@ -1659,7 +1668,7 @@ class ChemIdentity:
         if any(comp_chem[comp_chem[i]] != i for i in range(self.q)):
             raise ValueError(f"chem_map {chem_str!r} does not induce a valid complement on {self.symbols!r}.")
         self.comp = tuple(comp_chem)
-        self.is_identity = self.q == q
+        self.is_identity = bool(np.array_equal(self.lut, np.arange(q))) and self.symbols == alpha_u
 
     def classes(self) -> list[list[int]]:
         """Symbol indices grouped by chemical base."""
@@ -1722,15 +1731,24 @@ def _batch_violation_counts(
     pair_b: np.ndarray,
     max_homopolymer: int = 3,
     stem_len: int = 6,
+    *,
+    homo_lo: int = 0,
+    homo_hi: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized count of homopolymer (> max_homopolymer) and internal stem (>= stem_len) violations."""
     n_seq, n_full = arr_batch.shape
     if n_full > max_homopolymer:
-        eq_adj = arr_batch[:, 1:] == arr_batch[:, :-1]
-        homo_win = np.ones((n_seq, n_full - max_homopolymer), dtype=bool)
-        for off in range(max_homopolymer):
-            homo_win &= eq_adj[:, off : n_full - max_homopolymer + off]
-        n_homo = homo_win.sum(axis=1)
+        h_hi = (n_full - max_homopolymer) if homo_hi is None else min(n_full - max_homopolymer, int(homo_hi))
+        h_lo = max(0, int(homo_lo))
+        if h_lo < h_hi:
+            eq_adj = arr_batch[:, 1:] == arr_batch[:, :-1]
+            n_hw = h_hi - h_lo
+            homo_win = np.ones((n_seq, n_hw), dtype=bool)
+            for off in range(max_homopolymer):
+                homo_win &= eq_adj[:, h_lo + off : h_hi + off]
+            n_homo = homo_win.sum(axis=1)
+        else:
+            n_homo = np.zeros(n_seq, dtype=np.int64)
     else:
         n_homo = np.zeros(n_seq, dtype=np.int64)
 
@@ -1763,22 +1781,28 @@ def _find_first_violation(
     rc_stem: np.ndarray | None = None,
     pair_a: np.ndarray | None = None,
     pair_b: np.ndarray | None = None,
+    homo_lo: int = 0,
+    homo_hi: int | None = None,
 ) -> tuple[str, int, int] | None:
     """Return ('homopolymer', start, end) or ('stem', i, j) for the first violation, or None."""
     n = len(arr)
     # 1. Homopolymer run > max_homopolymer
     if n > max_homopolymer:
-        eq_adj = arr[1:] == arr[:-1]
-        homo_win = np.ones(n - max_homopolymer, dtype=bool)
-        for off in range(max_homopolymer):
-            homo_win &= eq_adj[off : n - max_homopolymer + off]
-        hits_h = np.flatnonzero(homo_win)
-        if len(hits_h) > 0:
-            st = int(hits_h[0])
-            en = st + max_homopolymer + 1
-            while en < n and arr[en] == arr[st]:
-                en += 1
-            return ("homopolymer", st, en)
+        h_hi = (n - max_homopolymer) if homo_hi is None else min(n - max_homopolymer, int(homo_hi))
+        h_lo = max(0, int(homo_lo))
+        if h_lo < h_hi:
+            eq_adj = arr[1:] == arr[:-1]
+            n_hw = h_hi - h_lo
+            homo_win = np.ones(n_hw, dtype=bool)
+            for off in range(max_homopolymer):
+                homo_win &= eq_adj[h_lo + off : h_hi + off]
+            hits_h = np.flatnonzero(homo_win)
+            if len(hits_h) > 0:
+                st = h_lo + int(hits_h[0])
+                en = st + max_homopolymer + 1
+                while en < n and arr[en] == arr[st]:
+                    en += 1
+                return ("homopolymer", st, en)
 
     # 2. Internal self-complementary reverse-complement stem of length >= stem_len with loop >= min_loop
     q_val = len(comp) if q is None else int(q)
@@ -1814,6 +1838,7 @@ def design_constrained_mod_upbm_probes(
     chem_map: str | dict[str, str] | None = None,
     max_repair_iters: int = 12,
     return_report: bool = False,
+    primer_3p: str = "",
 ) -> list[str] | tuple[list[str], dict[str, float | int | str]]:
     """Design a hazard-repaired native base-q universal probe library.
 
@@ -1837,7 +1862,13 @@ def design_constrained_mod_upbm_probes(
         chem_map: One chemical base per alphabet symbol (default ``'ACCGGT'`` for ``'ACMWGT'``).
         max_repair_iters: Substitution attempts per violating probe.
         return_report: Also return the post-repair report dict.
+        primer_3p: Optional constant 3' primer appended after ``clamp_3p`` before repair so
+            junction runs and stems pairing the variable region with the primer are repaired too.
+            Hazards wholly inside fixed flanks/primer cannot be edited away and are reported by
+            the post-repair check.
     """
+    if n_probes <= 0:
+        raise ValueError(f"Expected n_probes > 0, got {n_probes}.")
     q = len(alphabet)
     comp_t = tuple(int(c) for c in comp)
     chem = _resolve_hazard_identity(alphabet, comp_t, hazard_identity, chem_map)
@@ -1855,13 +1886,14 @@ def design_constrained_mod_upbm_probes(
     stride = var_len - (order - 1)
     per_cycle = math.ceil((q**order) / stride)
     n_cycles = math.ceil(n_probes / per_cycle)
+    flank_3p = f"{clamp_3p}{primer_3p}"
 
     raw_probes: list[str] = []
     for c_i in range(n_cycles):
         cyc = generate_qary_eulerian_debruijn(q=q, order=order, seed=seed + 1009 * c_i)
         raw_probes.extend(
             slice_debruijn_to_probes(
-                cyc, order=order, var_len=var_len, alphabet=alphabet, clamp_5p=clamp_5p, clamp_3p=clamp_3p
+                cyc, order=order, var_len=var_len, alphabet=alphabet, clamp_5p=clamp_5p, clamp_3p=flank_3p
             )
         )
     raw_probes = raw_probes[:n_probes]
@@ -1879,14 +1911,38 @@ def design_constrained_mod_upbm_probes(
     rc_stem = rc_qary_lmer_table(q_h, stem_len, comp_h, device="cpu").numpy()
     pair_a, pair_b = _build_stem_pairs(n_full, stem_len, min_loop)
 
+    # Repair targets only hazards that touch the editable variable region; hazards wholly inside
+    # fixed clamps/primer cannot be fixed by editing the variable region and are checked afterwards.
+    homo_lo = max(0, l_5p - max_homopolymer)
+    homo_hi = min(max(0, n_full - max_homopolymer), l_var_end)
+    if len(pair_a) > 0:
+        touch_var = ((pair_a < l_var_end) & (pair_a + stem_len > l_5p)) | (
+            (pair_b < l_var_end) & (pair_b + stem_len > l_5p)
+        )
+        pair_a_rep, pair_b_rep = pair_a[touch_var], pair_b[touch_var]
+    else:
+        pair_a_rep, pair_b_rep = pair_a, pair_b
+
     var_all = arr_all[:, l_5p:l_var_end]
     k6_codes = np.zeros((n_probes, var_len - k_cov + 1), dtype=np.int64)
     for p in range(k_cov):
         k6_codes = k6_codes * q + var_all[:, p : p + var_len - k_cov + 1]
     k6_counts = np.bincount(canon6[k6_codes.reshape(-1)], minlength=q**k_cov).astype(np.int64)
 
-    init_h, init_s = _batch_violation_counts(
+    init_full_h, init_full_s = _batch_violation_counts(
         haz(arr_all), q_h, rc_stem, pair_a, pair_b, max_homopolymer=max_homopolymer, stem_len=stem_len
+    )
+    n_before_full = int(((init_full_h > 0) | (init_full_s > 0)).sum())
+    init_h, init_s = _batch_violation_counts(
+        haz(arr_all),
+        q_h,
+        rc_stem,
+        pair_a_rep,
+        pair_b_rep,
+        max_homopolymer=max_homopolymer,
+        stem_len=stem_len,
+        homo_lo=homo_lo,
+        homo_hi=homo_hi,
     )
     viol_indices = np.flatnonzero((init_h > 0) | (init_s > 0))
     rng = np.random.default_rng(seed + 777)
@@ -1914,8 +1970,10 @@ def design_constrained_mod_upbm_probes(
                 min_loop=min_loop,
                 q=q_h,
                 rc_stem=rc_stem,
-                pair_a=pair_a,
-                pair_b=pair_b,
+                pair_a=pair_a_rep,
+                pair_b=pair_b_rep,
+                homo_lo=homo_lo,
+                homo_hi=homo_hi,
             )
             if viol is None:
                 break
@@ -1943,7 +2001,15 @@ def design_constrained_mod_upbm_probes(
                 cands[idx_e, p_full] = nb
 
             c_h, c_s = _batch_violation_counts(
-                haz(cands), q_h, rc_stem, pair_a, pair_b, max_homopolymer=max_homopolymer, stem_len=stem_len
+                haz(cands),
+                q_h,
+                rc_stem,
+                pair_a_rep,
+                pair_b_rep,
+                max_homopolymer=max_homopolymer,
+                stem_len=stem_len,
+                homo_lo=homo_lo,
+                homo_hi=homo_hi,
             )
             c_tot = c_h + c_s
             min_tot = int(c_tot.min())
@@ -1962,7 +2028,15 @@ def design_constrained_mod_upbm_probes(
                 np.add.at(k6_counts, old_c6, -1)
                 np.add.at(k6_counts, new_c6, 1)
                 cur_h, cur_s = _batch_violation_counts(
-                    haz(row[None, :]), q_h, rc_stem, pair_a, pair_b, max_homopolymer=max_homopolymer, stem_len=stem_len
+                    haz(row[None, :]),
+                    q_h,
+                    rc_stem,
+                    pair_a_rep,
+                    pair_b_rep,
+                    max_homopolymer=max_homopolymer,
+                    stem_len=stem_len,
+                    homo_lo=homo_lo,
+                    homo_hi=homo_hi,
                 )
                 cur_tot = int(cur_h[0] + cur_s[0])
                 continue
@@ -2013,7 +2087,7 @@ def design_constrained_mod_upbm_probes(
         return probes
     report: dict[str, float | int | str] = {
         "hazard_identity": hazard_identity,
-        "n_probes_violating_before_repair": int(len(viol_indices)),
+        "n_probes_violating_before_repair": n_before_full,
         "n_probes_violating_after_repair": n_left,
     }
     report.update(
@@ -2243,6 +2317,11 @@ def compute_ds_kmer_medians(
     q = len(alphabet)
     arr = encode_qary_seqs(seqs, alphabet=alphabet)
     n_seq, seq_len = arr.shape
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)
+    if y_arr.shape[0] != n_seq:
+        raise ValueError(f"y length {y_arr.shape[0]} != n_seq {n_seq}.")
+    if k < 1 or seq_len < k:
+        raise ValueError(f"Expected 1 <= k <= seq_len={seq_len}, got k={k}.")
     n_win = seq_len - k + 1
     rc_tbl = rc_qary_lmer_table(q, k, comp, device="cpu").numpy()
     u_all = np.arange(q**k, dtype=np.int64)
@@ -2259,7 +2338,7 @@ def compute_ds_kmer_medians(
         keep[:, 1:] = c_sorted[:, 1:] != c_sorted[:, :-1]
     row_idx = np.broadcast_to(np.arange(n_seq, dtype=np.int32)[:, None], c_sorted.shape)[keep]
     flat_c = c_sorted[keep]
-    flat_y = np.asarray(y, dtype=np.float64)[row_idx]
+    flat_y = y_arr[row_idx]
 
     if target_kmers is not None:
         if len(target_kmers) == 0:
@@ -2373,10 +2452,17 @@ def build_qary_forbidden_mask(
     lf_u = left_flank.upper()
     rf_u = right_flank.upper()
     alpha_set = set(alpha_u)
-    lf_ok = bool(lf_u) and all(c in alpha_set for c in lf_u)
-    rf_ok = bool(rf_u) and all(c in alpha_set for c in rf_u)
-    lf_tail = lf_u[-(l - 1) :] if lf_ok else ""
-    rf_head = rf_u[: (l - 1)] if rf_ok else ""
+    lf_cand = lf_u[-(l - 1) :] if l > 1 else ""
+    i_lf = len(lf_cand)
+    while i_lf > 0 and lf_cand[i_lf - 1] in alpha_set:
+        i_lf -= 1
+    lf_tail = lf_cand[i_lf:]
+
+    rf_cand = rf_u[: (l - 1)] if l > 1 else ""
+    i_rf = 0
+    while i_rf < len(rf_cand) and rf_cand[i_rf] in alpha_set:
+        i_rf += 1
+    rf_head = rf_cand[:i_rf]
     lf_arr = encode_qary_seqs([lf_tail], alphabet=alpha_u)[0] if lf_tail else None
     rf_arr = encode_qary_seqs([rf_head], alphabet=alpha_u)[0] if rf_head else None
     m_lf = len(lf_tail)
@@ -2799,6 +2885,13 @@ def design_focused_pbm_probes(
     else:
         v_use = v_raw
 
+    custom_dna_chem = use_dna4_fast and has_rules and chem is not None and not chem.is_identity
+    if custom_dna_chem and l < 3 and p0 is None and gc_target is None:
+        # 4**2 = 16 cannot be packed into a 32-bit word; route through the general base-q path.
+        # ACGT_TO_AGCT is an involution, so this converts AGCT back to ACGT order.
+        use_dna4_fast = False
+        v_use = _permute_acgt_table_to_agct(v_use, l)
+
     if use_dna4_fast:
         n_states = 1 << (2 * (l - 1))
         if p0 is None:
@@ -2810,22 +2903,9 @@ def design_focused_pbm_probes(
         else:
             p0_use = p0.to(dev)
 
-        if has_rules:
-            forb_bs = build_forbidden_lmer_bitset(
-                patterns=forbidden_patterns,
-                max_homopolymer=max_homopolymer,
-                l=l,
-                include_rc=True,
-                device=dev,
-            )
-        else:
-            forb_bs = None
-
-        # Hazards that only form across the junction with a fixed flank: exclude the first / last
-        # (l-1)-mers of the variable region that would complete them (no change when there is none).
         init_forb_t = term_forb_t = None
-        if has_rules and (clamp_5p or right_flank_full):
-            _, forb_i_acgt, forb_t_acgt = build_qary_forbidden_mask(
+        if custom_dna_chem:
+            forb_l_acgt, forb_i_acgt, forb_t_acgt = build_qary_forbidden_mask(
                 q=4,
                 l=l,
                 alphabet=DNA4_ALPHABET,
@@ -2835,11 +2915,50 @@ def design_focused_pbm_probes(
                 include_rc=True,
                 left_flank=clamp_5p,
                 right_flank=right_flank_full,
+                hazard_identity=hazard_identity,
+                chem_map=chem_map,
+            )
+            forb_bs = pack_forbidden_mask(
+                _permute_acgt_table_to_agct(torch.as_tensor(forb_l_acgt), l),
+                l=l,
+                device=dev,
             )
             if clamp_5p:
                 init_forb_t = _permute_acgt_table_to_agct(torch.as_tensor(forb_i_acgt, device=dev), l - 1)
             if right_flank_full:
                 term_forb_t = _permute_acgt_table_to_agct(torch.as_tensor(forb_t_acgt, device=dev), l - 1)
+        else:
+            if has_rules:
+                forb_bs = build_forbidden_lmer_bitset(
+                    patterns=forbidden_patterns,
+                    max_homopolymer=max_homopolymer,
+                    l=l,
+                    include_rc=True,
+                    device=dev,
+                )
+            else:
+                forb_bs = None
+
+            # Hazards that only form across the junction with a fixed flank: exclude the first / last
+            # (l-1)-mers of the variable region that would complete them (no change when there is none).
+            if has_rules and (clamp_5p or right_flank_full):
+                _, forb_i_acgt, forb_t_acgt = build_qary_forbidden_mask(
+                    q=4,
+                    l=l,
+                    alphabet=DNA4_ALPHABET,
+                    comp=DNA4_COMP,
+                    max_homopolymer=max_homopolymer,
+                    patterns=forbidden_patterns,
+                    include_rc=True,
+                    left_flank=clamp_5p,
+                    right_flank=right_flank_full,
+                    hazard_identity=hazard_identity,
+                    chem_map=chem_map,
+                )
+                if clamp_5p:
+                    init_forb_t = _permute_acgt_table_to_agct(torch.as_tensor(forb_i_acgt, device=dev), l - 1)
+                if right_flank_full:
+                    term_forb_t = _permute_acgt_table_to_agct(torch.as_tensor(forb_t_acgt, device=dev), l - 1)
 
         cal = calibrate_boltzmann_tilt(
             v_use,

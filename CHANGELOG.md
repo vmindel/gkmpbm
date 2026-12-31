@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.2.1
+
+Follow-up release addressing issues found during the post-0.2.0 re-review.
+
+### Fixed
+
+* **Constrained design and CLI `--primer-3p`.** `design_constrained_mod_upbm_probes` now accepts
+  `primer_3p` and includes `clamp_3p + primer_3p` *before* repair, and `gkmpbm design-universal
+  --mode constrained --primer-3p` passes it through instead of appending it afterwards. Runs across
+  the primer junction and stems pairing the variable region with the primer are now repaired. Repair
+  targets only hazards that touch the variable region; the post-repair check and report still cover
+  the full probe (so hazards wholly inside fixed flanks/primer are reported without scrambling the
+  variable region). Also rejects `n_probes <= 0`.
+* **`ChemIdentity.is_identity` and custom `chem_map` on `ACGT`.** `is_identity` now checks
+  `lut == [0..q-1]` and `symbols == alphabet` rather than just `self.q == q`, fixing mislabelled
+  per-base run rates and `chem_gc_frac` in `audit_pbm_probes` for permuted/renamed alphabets such as
+  `"ATCG"`. Dict `chem_map` values must be single characters. In `design_focused_pbm_probes`, a
+  non-identity `chem_map` on `ACGT` with `hazard_identity="chemical"` now compiles its forbidden
+  bitset via `pack_forbidden_mask` (with a `qary` fallback for `l < 3` when `p0` and `target_gc` are
+  unset) instead of ignoring `chem_map`.
+* **`flat_debruijn_viterbi` with `forbidden_init_states`.** Under the default
+  `pure_v_objective=True`, rebuilding `init_w` now preserves `-inf` entries already placed by
+  `forb_mask` and `forbidden_init_states`.
+* **Multi-GPU Triton launch and `normalize_sv=True` in `load_lsgkm_model`.** Wrapped
+  `_lsgkm_eval_kernel[grid](...)` in `with torch.cuda.device(dev):`, matching the other Triton
+  launches, and replaced `np.vectorize(int.bit_count)(neq)` (which raised `TypeError` on
+  `numpy.int32` arrays) with a vectorized integer bit-shift sum.
+* **Consistent integer inputs and validation across remaining APIs.**
+  * `PrimalGkmModel` (`fit_ridge`, `fit_logistic`, `predict`) and `AdditiveLmerOracle` flanks now
+    accept NumPy arrays and tensors in alphabet (`ACGT`) digit order with dtype/rank/range checks
+    (converting internally to 2-bit `AGCT`), matching `OccupancyGkmModel` and `QaryPrimalGkmModel`.
+    `fit_logistic` also validates `len(y_bin) == N`.
+  * `BiophysicalPwmBaseline` (`_to_onehot`, `fit`, `predict`) accepts `torch.Tensor`, `np.ndarray`
+    and strings via `_as_digit_tensor`, checks `n_restarts >= 1`, `seq_len >= motif_len`, and
+    `len(y) == n_seq`.
+  * `_as_digit_tensor` rejects complex tensors and ranks other than 1D/2D.
+  * `compute_ds_kmer_medians` validates `len(y) == len(seqs)` and `1 <= k <= seq_len` instead of
+    silently slicing `y[:len(seqs)]`.
+  * `OccupancyGkmModel.fit` and `BiophysicalPwmBaseline.fit` pass `T_max=max(int(n_steps), 1)` to
+    `CosineAnnealingLR`.
+* **Flank junctions with distal non-alphabet linkers.** `build_qary_forbidden_mask` now takes the
+  longest valid alphabet suffix/prefix within `l - 1` bases of each junction instead of disabling
+  junction checks if a non-alphabet character appears further out.
+* **Projector caches.** `_SHIFT_PROJECTORS` now uses weak references so CUDA `kept_shifts` tensors
+  are released when models are garbage-collected; `_MASK_PROJECTORS` was removed in favour of the
+  value-keyed `get_projector` cache so in-place edits to a `masks` list cannot return stale entries.
+* **Example & docs.** `examples/03_design_custom_pbm_arrays.py` now reports `k6_chem_valid_*` /
+  `k7_chem_valid_*` for the `hazard_identity="chemical"` run instead of `k6_valid_*` / `k7_valid_*`.
+  Clarified the `standardize_y=False` wording below and in `TECHNICAL.md`.
+
+### Tests
+
+* Added `tests/test_review_021.py` (10 tests; 45 → 55 total), covering all fixes above plus
+  `load_lsgkm_model`, `AdditiveLmerOracle`, `fit_markov_background`, `build_central_pos_weights`,
+  `build_cooperative_zone_weights`, and multi-zone DP/sampling/Viterbi.
+
 ## 0.2.0
 
 A review-driven release: fitting no longer depends on the units of the response, array design
@@ -20,8 +76,10 @@ real ETS1 and EGR1 arrays is summarised under "Checked on real data" and in the 
    * Now: 0.965 for all three. `lam` has one meaning whatever the units; the default 200 was within
      0.005 of the best value in a sweep from 50 to 800.
    * Fits of data that happened to be on a unit scale change slightly (0.962 → 0.965 above).
-   * To reproduce an earlier fit exactly: `standardize_y=False` (and `warm_start_ridge=False` for
-     non-DNA alphabets).
+   * To reproduce an earlier fit closely: `standardize_y=False` (and `warm_start_ridge=False` for
+     non-DNA alphabets). On CPU, 5mC fits match 0.1.0 to float32 rounding (`~5e-7`); DNA fits agree
+     closely (`r = 0.999999`, within `~0.5%` of response sd), because the new projector changes
+     float32 summation order while Adam's un-floored `eps=1e-8` is left active.
 2. **The ridge warm start is on for every alphabet** (`warm_start_ridge=None`). It used to be
    skipped for non-DNA alphabets.
    * 5mC demo data, `l=8, k=5`: held-out r 0.904 → 0.940 (plain linear ridge: 0.924).

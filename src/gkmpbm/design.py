@@ -304,6 +304,29 @@ def build_cooperative_zone_weights(
     return torch.as_tensor(mat, dtype=dtype, device=dev)
 
 
+def pack_forbidden_mask(
+    forbidden_mask: np.ndarray | torch.Tensor,
+    l: int = 11,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Pack a (4^l,) boolean mask (True = forbidden) into a (4^l // 32,) int32 bitset."""
+    n_lmers = 1 << (2 * l)
+    if n_lmers < 32:
+        raise ValueError(f"l={l} too small for 32-bit packing.")
+    if isinstance(forbidden_mask, torch.Tensor):
+        forbidden = forbidden_mask.detach().cpu().numpy().astype(bool, copy=False).reshape(-1)
+    else:
+        forbidden = np.asarray(forbidden_mask, dtype=bool).reshape(-1)
+    if forbidden.size != n_lmers:
+        raise ValueError(f"forbidden_mask has {forbidden.size} entries, expected 4^{l}={n_lmers}.")
+    n_words = n_lmers // 32
+    f_reshaped = forbidden.reshape(n_words, 32)
+    bits = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
+    words_u32 = np.sum(np.where(f_reshaped, bits, np.uint32(0)), axis=1, dtype=np.uint32)
+    words_i32 = words_u32.view(np.int32)
+    return torch.as_tensor(words_i32.copy(), dtype=torch.int32, device=device)
+
+
 def build_forbidden_lmer_bitset(
     patterns: Sequence[str] = (),
     max_homopolymer: int | None = None,
@@ -344,12 +367,7 @@ def build_forbidden_lmer_bitset(
             shift = 2 * offset
             forbidden |= ((u >> shift) & p_mask) == p_code
 
-    n_words = n_lmers // 32
-    f_reshaped = forbidden.reshape(n_words, 32)
-    bits = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
-    words_u32 = np.sum(np.where(f_reshaped, bits, np.uint32(0)), axis=1, dtype=np.uint32)
-    words_i32 = words_u32.view(np.int32)
-    return torch.as_tensor(words_i32.copy(), dtype=torch.int32, device=device)
+    return pack_forbidden_mask(forbidden, l=l, device=device)
 
 
 def unpack_forbidden_mask(
@@ -777,10 +795,11 @@ def flat_debruijn_viterbi(
             edge_w = base_edge_w + v_2d_safe
         if not has_left:
             gc_init: torch.Tensor = prep["gc_init"]  # type: ignore[assignment]
-            init_w = float(mu_gc) * gc_init
-            if forb_mask is not None:
-                all_forb = forb_mask.view(n_states, 4).all(dim=1)
-                init_w = torch.where(all_forb, torch.full_like(init_w, float("-inf")), init_w)
+            init_w = torch.where(
+                torch.isfinite(init_w),
+                float(mu_gc) * gc_init,
+                init_w,
+            )
 
     edge_3d = None if edge_w is None else edge_w.view(4, s_suf, 4)
     base_edge_3d = base_edge_w.view(4, s_suf, 4)

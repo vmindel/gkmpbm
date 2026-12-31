@@ -64,13 +64,15 @@ def main() -> None:
             n_probes=n_safe, var_len=25, order=7, max_homopolymer=3, stem_len=6, seed=42,
             hazard_identity=identity, max_repair_iters=iters, return_report=True,
         )
+        vtag = "chem_valid" if identity == "chemical" else "valid"
+        vlabel = "chem-valid" if identity == "chemical" else "valid"
         print(
             f"[2] Repaired base-6, hazard_identity={identity!r} ({time.perf_counter() - t0:.2f}s): n={len(safe_by_identity[identity]):,} | "
             f"symbol level: run>=4 {100*rep['symbol_homopolymer_violation_rate']:.2f}%, stem>=6bp {100*rep['symbol_internal_stem_violation_rate']:.2f}% | "
             f"chemical level: run>=4 {100*rep['chem_homopolymer_violation_rate']:.2f}% (G-run {100*rep['chem_G_run_ge4_rate']:.2f}%), "
             f"stem>=6bp {100*rep['chem_internal_stem_violation_rate']:.2f}%, GC {100*rep['chem_gc_frac']:.1f}% | "
-            f"valid 6-mer cov={100*rep['k6_valid_coverage_frac']:.2f}% (min={rep['k6_valid_nonpal_min']}), "
-            f"valid 7-mers on no probe: {rep['k7_valid_uncovered_nonpal']:,} of {rep['k7_valid_total_nonpal']:,}"
+            f"{vlabel} 6-mer cov={100*rep[f'k6_{vtag}_coverage_frac']:.2f}% (min={rep[f'k6_{vtag}_nonpal_min']}), "
+            f"{vlabel} 7-mers on no probe: {rep[f'k7_{vtag}_uncovered_nonpal']:,} of {rep[f'k7_{vtag}_total_nonpal']:,}"
         )
 
     # 3. Pilot-to-Focused 4-letter DNA PBM library via flat KL-Boltzmann DP
